@@ -9,6 +9,7 @@
 
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
+#include <drm/drm_blend.h>
 #include <drm/drm_fourcc.h>
 #include <drm/drm_framebuffer.h>
 #include <drm/drm_gem_atomic_helper.h>
@@ -28,6 +29,7 @@ static void tegra_plane_reset(struct drm_plane *plane)
 {
 	struct tegra_plane *p = to_tegra_plane(plane);
 	struct tegra_plane_state *state;
+	u64 zpos = p->index;
 	unsigned int i;
 
 	if (plane->state)
@@ -38,10 +40,15 @@ static void tegra_plane_reset(struct drm_plane *plane)
 
 	state = kzalloc_obj(*state);
 	if (state) {
+		if (p->dc->soc->prefer_win_c_for_overlay && plane->zpos_property)
+			drm_object_property_get_default_value(&plane->base,
+							      plane->zpos_property,
+							      &zpos);
+
 		plane->state = &state->base;
 		plane->state->plane = plane;
-		plane->state->zpos = p->index;
-		plane->state->normalized_zpos = p->index;
+		plane->state->zpos = zpos;
+		plane->state->normalized_zpos = zpos;
 
 		for (i = 0; i < 3; i++)
 			state->iova[i] = DMA_MAPPING_ERROR;
@@ -611,6 +618,10 @@ static int tegra_plane_setup_opacity(struct tegra_plane *tegra,
 		break;
 	}
 
+	if (tegra->base.blend_mode_property &&
+	    state->base.pixel_blend_mode == DRM_MODE_BLEND_PIXEL_NONE)
+		state->opaque = true;
+
 	return 0;
 }
 
@@ -624,6 +635,7 @@ static int tegra_plane_check_transparency(struct tegra_plane *tegra,
 
 	/* check if zpos / transparency changed */
 	if (old->normalized_zpos == state->base.normalized_zpos &&
+	    old->pixel_blend_mode == state->base.pixel_blend_mode &&
 	    to_tegra_plane_state(old)->opaque == state->opaque)
 		return 0;
 
@@ -681,7 +693,9 @@ static void tegra_plane_update_transparency(struct tegra_plane *tegra,
 
 		index = tegra_plane_get_overlap_index(tegra, p);
 
-		if (new->fb && __drm_format_has_alpha(new->fb->format->format))
+		if (new->fb && __drm_format_has_alpha(new->fb->format->format) &&
+		    (!plane->blend_mode_property ||
+		     new->pixel_blend_mode != DRM_MODE_BLEND_PIXEL_NONE))
 			state->blending[index].alpha = true;
 		else
 			state->blending[index].alpha = false;
@@ -744,10 +758,47 @@ static int tegra_plane_setup_transparency(struct tegra_plane *tegra,
 	return 0;
 }
 
+static int tegra_plane_check_premultiplied_overlap(struct tegra_plane *tegra,
+						struct tegra_plane_state *state)
+{
+	struct drm_plane_state *new;
+	struct drm_plane *plane;
+	unsigned int active = 0;
+	bool premultiplied = false;
+
+	if (!tegra->base.blend_mode_property)
+		return 0;
+
+	drm_for_each_plane(plane, tegra->base.dev) {
+		struct tegra_plane *p = to_tegra_plane(plane);
+
+		if (p->dc != tegra->dc)
+			continue;
+		new = drm_atomic_get_plane_state(state->base.state, plane);
+		if (IS_ERR(new))
+			return PTR_ERR(new);
+		if (!new->fb || !new->crtc)
+			continue;
+		active++;
+		premultiplied |= new->pixel_blend_mode == DRM_MODE_BLEND_PREMULTI &&
+			__drm_format_has_alpha(new->fb->format->format);
+	}
+
+	/* The two-window PREMULT equation follows the Tegra30 vendor driver.
+	 * Keep three-window premultiplied mixtures out until their dependent
+	 * blend equations are validated; coverage-only compositions stay valid.
+	 */
+	return active > 2 && premultiplied ? -EINVAL : 0;
+}
+
 int tegra_plane_setup_legacy_state(struct tegra_plane *tegra,
 				   struct tegra_plane_state *state)
 {
 	int err;
+
+	err = tegra_plane_check_premultiplied_overlap(tegra, state);
+	if (err < 0)
+		return err;
 
 	err = tegra_plane_setup_opacity(tegra, state);
 	if (err < 0)

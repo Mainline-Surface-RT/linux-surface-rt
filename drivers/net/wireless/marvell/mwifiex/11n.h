@@ -70,6 +70,10 @@ static inline u8
 mwifiex_is_ampdu_allowed(struct mwifiex_private *priv,
 			 struct mwifiex_ra_list_tbl *ptr, int tid)
 {
+	/* Do not retry a peer that repeatedly failed BA negotiation until
+	 * this RA/TID is recreated on reconnect. Single frames remain usable. */
+	if (ptr->addba_timeouts >= 3)
+		return false;
 	if (is_broadcast_ether_addr(ptr->ra))
 		return false;
 	if (GET_BSS_ROLE(priv) == MWIFIEX_BSS_ROLE_UAP) {

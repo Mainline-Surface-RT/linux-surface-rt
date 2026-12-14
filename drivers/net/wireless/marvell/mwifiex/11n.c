@@ -161,6 +161,20 @@ int mwifiex_ret_11n_addba_req(struct mwifiex_private *priv,
 		if (ra_list) {
 			ra_list->ba_status = BA_SETUP_NONE;
 			ra_list->amsdu_in_ampdu = false;
+			/* A timeout left the packet count above the trigger, causing
+			 * a new one-second firmware transaction on every packet.
+			 * Bound consecutive retries per peer/TID until reconnect. */
+			ra_list->ba_pkt_count = 0;
+			if (add_ba_rsp->add_rsp_result == BA_RESULT_TIMEOUT &&
+			    ra_list->addba_timeouts < 3) {
+				ra_list->addba_timeouts++;
+				if (ra_list->addba_timeouts == 3)
+					mwifiex_dbg(priv->adapter, MSG,
+						    "BA: peer %pM tid %d timed out 3 times; using single MPDUs until reconnect (status=%u result=%u)\n",
+						    add_ba_rsp->peer_mac_addr, tid,
+						    le16_to_cpu(add_ba_rsp->status_code),
+						    add_ba_rsp->add_rsp_result);
+			}
 		}
 		mwifiex_del_ba_tbl(priv, tid, add_ba_rsp->peer_mac_addr,
 				   TYPE_DELBA_SENT, true);
@@ -183,6 +197,7 @@ int mwifiex_ret_11n_addba_req(struct mwifiex_private *priv,
 		if (ra_list) {
 			ra_list->amsdu_in_ampdu = tx_ba_tbl->amsdu;
 			ra_list->ba_status = BA_SETUP_COMPLETE;
+			ra_list->addba_timeouts = 0;
 		}
 	} else {
 		mwifiex_dbg(priv->adapter, ERROR, "BA stream not created\n");

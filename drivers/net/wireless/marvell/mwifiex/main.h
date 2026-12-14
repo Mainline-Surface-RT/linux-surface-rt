@@ -52,6 +52,8 @@ extern bool aggr_ctrl;
 struct mwifiex_adapter;
 struct mwifiex_private;
 
+bool mwifiex_surface_rt_no_ps(struct mwifiex_adapter *adapter);
+
 enum {
 	MWIFIEX_ASYNC_CMD,
 	MWIFIEX_SYNC_CMD
@@ -293,6 +295,7 @@ struct mwifiex_ra_list_tbl {
 	u16 max_amsdu;
 	u16 ba_pkt_count;
 	u8 ba_packet_thr;
+	u8 addba_timeouts; /* consecutive failures for this peer/TID */
 	enum mwifiex_ba_status ba_status;
 	u8 amsdu_in_ampdu;
 	u16 total_pkt_count;
@@ -681,6 +684,7 @@ struct mwifiex_private {
 	struct sk_buff_head bypass_txq;
 	struct mwifiex_user_scan_chan hidden_chan[MWIFIEX_USER_SCAN_CHAN_MAX];
 	bool ht_param_present;
+	bool sta_configure_unsupported;
 };
 
 

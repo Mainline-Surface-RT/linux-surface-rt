@@ -6,6 +6,7 @@
  */
 
 #include <linux/unaligned.h>
+#include <linux/of.h>
 #include "decl.h"
 #include "ioctl.h"
 #include "util.h"
@@ -1666,6 +1667,23 @@ int mwifiex_ret_get_hw_spec(struct mwifiex_private *priv,
 
 	if (adapter->fw_api_ver == MWIFIEX_FW_V15)
 		adapter->scan_chan_gap_enabled = true;
+
+	/* The Surface RT SD8797 firmware reports LINK_LOST after repeated
+	 * connected EXT_SCAN requests, without command or SDIO timeouts.
+	 * Its existing SCAN command path survives the same comparison.
+	 * Limit this compatibility quirk to the tested board and firmware;
+	 * 14.62.17.p215 also needs SCAN: it predates SCAN_EXT entirely.
+	 * Newer firmware and other adapters keep their advertised scan mode.
+	 */
+	if (adapter->iface_type == MWIFIEX_SDIO &&
+	    (adapter->fw_release_number == 0x3b0e441d ||
+	     adapter->fw_release_number == 0xd70e3e11) &&
+	    of_machine_is_compatible("microsoft,surface-rt")) {
+		adapter->ext_scan = false;
+		mwifiex_dbg(adapter, MSG,
+			    "Surface RT SD8797: using legacy SCAN for firmware %#x\n",
+			    adapter->fw_release_number);
+	}
 
 	if (adapter->key_api_major_ver != KEY_API_VER_MAJOR_V2)
 		adapter->host_mlme_enabled = false;

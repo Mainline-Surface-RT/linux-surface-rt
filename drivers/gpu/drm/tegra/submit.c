@@ -3,15 +3,21 @@
 
 #include <linux/dma-fence-array.h>
 #include <linux/dma-mapping.h>
+#include <linux/log2.h>
+#include <linux/mm.h>
+#include <linux/of.h>
+#include <linux/spinlock.h>
 #include <linux/file.h>
 #include <linux/host1x.h>
 #include <linux/iommu.h>
 #include <linux/kref.h>
 #include <linux/list.h>
 #include <linux/nospec.h>
+#include <linux/overflow.h>
 #include <linux/pm_runtime.h>
 #include <linux/scatterlist.h>
 #include <linux/slab.h>
+#include <linux/sizes.h>
 #include <linux/sync_file.h>
 
 #include <drm/drm_drv.h>
@@ -28,6 +34,21 @@
 		"%s: job submission failed: " fmt "\n", \
 		current->comm, ##__VA_ARGS__)
 
+/* Cache only idle command buffers. Active jobs keep their own references. */
+#define GATHER_CACHE_MAX_SIZE SZ_128K
+#define GATHER_CACHE_MAX_BYTES SZ_512K
+#define GATHER_CACHE_MAX_BUFFERS 8
+
+struct tegra_drm_gather_pool {
+	struct kref ref;
+	struct device *dev;
+	spinlock_t lock;
+	struct list_head idle;
+	size_t idle_bytes;
+	unsigned int idle_count;
+	bool closed;
+};
+
 struct gather_bo {
 	struct host1x_bo base;
 
@@ -36,7 +57,11 @@ struct gather_bo {
 	struct device *dev;
 	u32 *gather_data;
 	dma_addr_t gather_data_dma;
+	struct page *pages;
 	size_t gather_data_words;
+	size_t allocation_size;
+	struct tegra_drm_gather_pool *pool;
+	struct list_head idle;
 };
 
 static struct host1x_bo *gather_bo_get(struct host1x_bo *host_bo)
@@ -48,13 +73,135 @@ static struct host1x_bo *gather_bo_get(struct host1x_bo *host_bo)
 	return host_bo;
 }
 
+static void gather_pool_release(struct kref *ref)
+{
+	struct tegra_drm_gather_pool *pool =
+		container_of(ref, struct tegra_drm_gather_pool, ref);
+
+	put_device(pool->dev);
+	kfree(pool);
+}
+
+int tegra_drm_gather_pool_init(struct tegra_drm_context *context, struct device *dev)
+{
+	struct tegra_drm_gather_pool *pool;
+
+	pool = kzalloc_obj(*pool);
+	if (!pool)
+		return -ENOMEM;
+
+	kref_init(&pool->ref);
+	pool->dev = get_device(dev);
+	spin_lock_init(&pool->lock);
+	INIT_LIST_HEAD(&pool->idle);
+	context->gather_pool = pool;
+	return 0;
+}
+
+static void gather_bo_destroy(struct gather_bo *bo)
+{
+	struct tegra_drm_gather_pool *pool = bo->pool;
+
+	if (bo->pages)
+		__free_pages(bo->pages, get_order(bo->allocation_size));
+	else
+		dma_free_attrs(bo->dev, bo->allocation_size, bo->gather_data,
+			       bo->gather_data_dma, 0);
+	kfree(bo);
+	kref_put(&pool->ref, gather_pool_release);
+}
+
+void tegra_drm_gather_pool_destroy(struct tegra_drm_gather_pool *pool)
+{
+	struct gather_bo *bo, *tmp;
+	unsigned long flags;
+	LIST_HEAD(idle);
+
+	if (!pool)
+		return;
+
+	/* In-flight BOs keep the pool and DMA device alive after channel close. */
+	spin_lock_irqsave(&pool->lock, flags);
+	pool->closed = true;
+	list_splice_init(&pool->idle, &idle);
+	pool->idle_bytes = 0;
+	pool->idle_count = 0;
+	spin_unlock_irqrestore(&pool->lock, flags);
+
+	list_for_each_entry_safe(bo, tmp, &idle, idle) {
+		list_del(&bo->idle);
+		gather_bo_destroy(bo);
+	}
+	kref_put(&pool->ref, gather_pool_release);
+}
+
 static void gather_bo_release(struct kref *ref)
 {
 	struct gather_bo *bo = container_of(ref, struct gather_bo, ref);
+	struct tegra_drm_gather_pool *pool = bo->pool;
+	struct gather_bo *victim, *tmp;
+	unsigned long flags;
+	bool cached = false;
+	LIST_HEAD(retired);
 
-	dma_free_attrs(bo->dev, bo->gather_data_words * 4, bo->gather_data, bo->gather_data_dma,
-		       0);
-	kfree(bo);
+	/* This is the final Host1x reference, including all pinned mappings. */
+	spin_lock_irqsave(&pool->lock, flags);
+	if (!pool->closed && bo->allocation_size <= GATHER_CACHE_MAX_SIZE) {
+		/* Small idle buffers must not permanently exclude larger, reusable
+		 * command streams. Retain the larger buffers since they can also
+		 * service small submissions, and free evictions outside the lock.
+		 */
+		while (pool->idle_count >= GATHER_CACHE_MAX_BUFFERS ||
+		       pool->idle_bytes + bo->allocation_size > GATHER_CACHE_MAX_BYTES) {
+			struct gather_bo *smallest = NULL;
+
+			list_for_each_entry(victim, &pool->idle, idle)
+				if (!smallest || victim->allocation_size < smallest->allocation_size)
+					smallest = victim;
+			if (!smallest || smallest->allocation_size >= bo->allocation_size)
+				break;
+			list_move_tail(&smallest->idle, &retired);
+			pool->idle_count--;
+			pool->idle_bytes -= smallest->allocation_size;
+		}
+		if (pool->idle_count < GATHER_CACHE_MAX_BUFFERS &&
+		    pool->idle_bytes + bo->allocation_size <= GATHER_CACHE_MAX_BYTES) {
+			list_add(&bo->idle, &pool->idle);
+			pool->idle_count++;
+			pool->idle_bytes += bo->allocation_size;
+			cached = true;
+		}
+	}
+	spin_unlock_irqrestore(&pool->lock, flags);
+
+	list_for_each_entry_safe(victim, tmp, &retired, idle) {
+		list_del(&victim->idle);
+		gather_bo_destroy(victim);
+	}
+	if (!cached)
+		gather_bo_destroy(bo);
+}
+
+static struct gather_bo *gather_bo_reuse(struct tegra_drm_gather_pool *pool,
+				       size_t size)
+{
+	struct gather_bo *bo, *best = NULL;
+	unsigned long flags;
+
+	spin_lock_irqsave(&pool->lock, flags);
+	list_for_each_entry(bo, &pool->idle, idle) {
+		if (bo->allocation_size >= size &&
+		    (!best || bo->allocation_size < best->allocation_size))
+			best = bo;
+	}
+	if (best) {
+		list_del_init(&best->idle);
+		pool->idle_count--;
+		pool->idle_bytes -= best->allocation_size;
+		kref_init(&best->ref);
+	}
+	spin_unlock_irqrestore(&pool->lock, flags);
+	return best;
 }
 
 static void gather_bo_put(struct host1x_bo *host_bo)
@@ -69,6 +216,7 @@ gather_bo_pin(struct device *dev, struct host1x_bo *bo, enum dma_data_direction 
 {
 	struct gather_bo *gather = container_of(bo, struct gather_bo, base);
 	struct host1x_bo_mapping *map;
+	unsigned long attrs = 0;
 	int err;
 
 	map = kzalloc_obj(*map);
@@ -76,7 +224,7 @@ gather_bo_pin(struct device *dev, struct host1x_bo *bo, enum dma_data_direction 
 		return ERR_PTR(-ENOMEM);
 
 	kref_init(&map->ref);
-	map->bo = host1x_bo_get(bo);
+	map->bo = bo;
 	map->direction = direction;
 	map->dev = dev;
 
@@ -86,17 +234,27 @@ gather_bo_pin(struct device *dev, struct host1x_bo *bo, enum dma_data_direction 
 		goto free;
 	}
 
-	err = dma_get_sgtable(gather->dev, map->sgt, gather->gather_data, gather->gather_data_dma,
-			      gather->gather_data_words * 4);
+	if (gather->pages) {
+		err = sg_alloc_table(map->sgt, 1, GFP_KERNEL);
+		if (!err)
+			sg_set_page(map->sgt->sgl, gather->pages,
+				    gather->allocation_size, 0);
+	} else {
+		err = dma_get_sgtable(gather->dev, map->sgt, gather->gather_data,
+				      gather->gather_data_dma, gather->allocation_size);
+		/* Keep the existing coherent allocation's CPU alias untouched. */
+		attrs = DMA_ATTR_SKIP_CPU_SYNC;
+	}
 	if (err)
 		goto free_sgt;
 
-	err = dma_map_sgtable(dev, map->sgt, direction, 0);
+	/* Flush the commands written and validated by the CPU for cached pages. */
+	err = dma_map_sgtable(dev, map->sgt, direction, attrs);
 	if (err)
 		goto free_sgt;
 
 	map->phys = sg_dma_address(map->sgt->sgl);
-	map->size = gather->gather_data_words * 4;
+	map->size = gather->allocation_size;
 	map->chunks = err;
 
 	return map;
@@ -111,13 +269,16 @@ free:
 
 static void gather_bo_unpin(struct host1x_bo_mapping *map)
 {
+	struct gather_bo *gather;
+
 	if (!map)
 		return;
 
-	dma_unmap_sgtable(map->dev, map->sgt, map->direction, 0);
+	gather = container_of(map->bo, struct gather_bo, base);
+	dma_unmap_sgtable(map->dev, map->sgt, map->direction,
+			  gather->pages ? 0 : DMA_ATTR_SKIP_CPU_SYNC);
 	sg_free_table(map->sgt);
 	kfree(map->sgt);
-	host1x_bo_put(map->bo);
 
 	kfree(map);
 }
@@ -193,28 +354,55 @@ static int submit_copy_gather_data(struct gather_bo **pbo, struct device *dev,
 		return -EINVAL;
 	}
 
-	bo = kzalloc_obj(*bo);
+	bo = gather_bo_reuse(context->gather_pool, copy_len);
 	if (!bo) {
-		SUBMIT_ERR(context, "failed to allocate memory for bo info");
-		return -ENOMEM;
+		size_t allocation_size = copy_len;
+
+		if (copy_len <= GATHER_CACHE_MAX_SIZE)
+			allocation_size = roundup_pow_of_two(max_t(size_t, copy_len, PAGE_SIZE));
+
+		bo = kzalloc_obj(*bo);
+		if (!bo) {
+			SUBMIT_ERR(context, "failed to allocate memory for bo info");
+			return -ENOMEM;
+		}
+
+		host1x_bo_init(&bo->base, &gather_bo_ops);
+		kref_init(&bo->ref);
+		INIT_LIST_HEAD(&bo->idle);
+		bo->dev = dev;
+		bo->allocation_size = allocation_size;
+		bo->pool = context->gather_pool;
+		kref_get(&bo->pool->ref);
+
+		/* Small command buffers fit in lowmem on Surface RT. Try the
+		 * page allocator without reclaim before entering synchronous CMA.
+		 * The Host1x mapping will handle the CPU cache for these pages.
+		 */
+		if (allocation_size <= SZ_16K &&
+		    of_machine_is_compatible("microsoft,surface-rt"))
+			bo->pages = alloc_pages(GFP_NOWAIT | __GFP_NOWARN,
+						get_order(allocation_size));
+
+		if (bo->pages)
+			bo->gather_data = page_address(bo->pages);
+		else
+			bo->gather_data = dma_alloc_attrs(dev, allocation_size,
+							  &bo->gather_data_dma,
+							  GFP_KERNEL | __GFP_NOWARN, 0);
+		if (!bo->gather_data) {
+			SUBMIT_ERR(context, "failed to allocate memory for gather data");
+			kref_put(&bo->pool->ref, gather_pool_release);
+			kfree(bo);
+			return -ENOMEM;
+		}
 	}
 
-	host1x_bo_init(&bo->base, &gather_bo_ops);
-	kref_init(&bo->ref);
-	bo->dev = dev;
-
-	bo->gather_data = dma_alloc_attrs(dev, copy_len, &bo->gather_data_dma,
-					  GFP_KERNEL | __GFP_NOWARN, 0);
-	if (!bo->gather_data) {
-		SUBMIT_ERR(context, "failed to allocate memory for gather data");
-		kfree(bo);
-		return -ENOMEM;
-	}
-
+	/* Preserve zeroed padding and never expose data left by a previous job. */
+	memset(bo->gather_data, 0, bo->allocation_size);
 	if (copy_from_user(bo->gather_data, u64_to_user_ptr(args->gather_data_ptr), copy_len)) {
 		SUBMIT_ERR(context, "failed to copy gather data from userspace");
-		dma_free_attrs(dev, copy_len, bo->gather_data, bo->gather_data_dma, 0);
-		kfree(bo);
+		gather_bo_put(&bo->base);
 		return -EFAULT;
 	}
 
@@ -228,16 +416,41 @@ static int submit_copy_gather_data(struct gather_bo **pbo, struct device *dev,
 static int submit_write_reloc(struct tegra_drm_context *context, struct gather_bo *bo,
 			      struct drm_tegra_submit_buf *buf, struct tegra_drm_mapping *mapping)
 {
-	/* TODO check that target_offset is within bounds */
-	dma_addr_t iova = mapping->iova + buf->reloc.target_offset;
+	dma_addr_t iova;
+	u64 address;
+	size_t size = host1x_to_tegra_bo(mapping->bo)->gem.size;
 	u32 written_ptr;
+
+	/* A valid mapping ID does not make an arbitrary offset valid. Keep the
+	 * 64-bit UAPI offset intact until it has been checked, especially on
+	 * ARM32 where assigning it to dma_addr_t could silently truncate it.
+	 */
+	if (buf->reloc.target_offset >= size ||
+	    buf->reloc.shift >= sizeof(iova) * 8) {
+		SUBMIT_ERR(context, "invalid relocation target offset %llu (size %zu), shift %u",
+			   (unsigned long long)buf->reloc.target_offset, size,
+			   buf->reloc.shift);
+		return -EINVAL;
+	}
+
+	if (check_add_overflow((u64)mapping->iova, buf->reloc.target_offset, &address) ||
+	    address > (dma_addr_t)~0) {
+		SUBMIT_ERR(context, "relocation address overflow");
+		return -EINVAL;
+	}
+	iova = address;
 
 #ifdef CONFIG_ARCH_DMA_ADDR_T_64BIT
 	if (buf->flags & DRM_TEGRA_SUBMIT_RELOC_SECTOR_LAYOUT)
 		iova |= BIT_ULL(39);
 #endif
 
-	written_ptr = iova >> buf->reloc.shift;
+	address = (u64)iova >> buf->reloc.shift;
+	if (address > U32_MAX) {
+		SUBMIT_ERR(context, "relocation address does not fit gather word");
+		return -EINVAL;
+	}
+	written_ptr = address;
 
 	if (buf->reloc.gather_offset_words >= bo->gather_data_words) {
 		SUBMIT_ERR(context,
@@ -540,10 +753,13 @@ int tegra_drm_ioctl_channel_submit(struct drm_device *drm, void *data,
 
 		err = dma_fence_wait_timeout(fence, true, msecs_to_jiffies(10000));
 		dma_fence_put(fence);
-		if (err) {
-			SUBMIT_ERR(context, "wait for syncobj_in timed out");
+		if (err <= 0) {
+			if (!err)
+				err = -ETIMEDOUT;
+			SUBMIT_ERR(context, "wait for syncobj_in failed: %d", err);
 			goto unlock;
 		}
+		err = 0;
 	}
 
 	if (args->syncobj_out) {
@@ -646,13 +862,17 @@ int tegra_drm_ioctl_channel_submit(struct drm_device *drm, void *data,
 	args->syncpt.value = job->syncpt_end;
 
 	if (syncobj) {
-		struct dma_fence *fence = host1x_fence_create(job->syncpt, job->syncpt_end, true);
-		if (IS_ERR(fence)) {
-			err = PTR_ERR(fence);
-			SUBMIT_ERR(context, "failed to create postfence: %d", err);
+		/* The channel already created and armed this completion fence.
+		 * Reuse it instead of allocating another fence after submission.
+		 * replace_fence() takes its own reference; the job keeps its own.
+		 */
+		if (!job->fence) {
+			err = -ENOMEM;
+			SUBMIT_ERR(context, "job has no completion fence");
+			goto put_job;
 		}
 
-		drm_syncobj_replace_fence(syncobj, fence);
+		drm_syncobj_replace_fence(syncobj, job->fence);
 	}
 
 	goto put_job;

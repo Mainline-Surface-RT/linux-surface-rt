@@ -220,7 +220,9 @@ static void tegra_plane_setup_blending_legacy(struct tegra_plane *plane)
 		 * Enable alpha blending if pixel format has an alpha
 		 * component.
 		 */
-		foreground |= BLEND_CONTROL_ALPHA;
+		foreground |= plane->base.blend_mode_property &&
+			state->base.pixel_blend_mode == DRM_MODE_BLEND_PREMULTI ?
+			BLEND_CONTROL_PREMULT : BLEND_CONTROL_ALPHA;
 
 		/*
 		 * If any of the windows on top of this window is opaque, it
@@ -742,6 +744,9 @@ static void tegra_plane_atomic_update(struct drm_plane *plane,
 	if (!new_state->visible)
 		return tegra_plane_atomic_disable(plane, state);
 
+	if (drm_atomic_get_new_crtc_state(state, new_state->crtc)->async_flip)
+		return;
+
 	memset(&window, 0, sizeof(window));
 	window.src.x = new_state->src.x1 >> 16;
 	window.src.y = new_state->src.y1 >> 16;
@@ -818,6 +823,18 @@ static unsigned long tegra_plane_get_possible_crtcs(struct drm_device *drm)
 	return 1 << drm->mode_config.num_crtc;
 }
 
+static int tegra_plane_create_blend_property(struct tegra_dc *dc,
+					   struct tegra_plane *plane)
+{
+	if (!dc->soc->has_legacy_blending)
+		return 0;
+
+	return drm_plane_create_blend_mode_property(&plane->base,
+		BIT(DRM_MODE_BLEND_PIXEL_NONE) |
+		BIT(DRM_MODE_BLEND_PREMULTI) |
+		BIT(DRM_MODE_BLEND_COVERAGE));
+}
+
 static struct drm_plane *tegra_primary_plane_create(struct drm_device *drm,
 						    struct tegra_dc *dc)
 {
@@ -858,6 +875,13 @@ static struct drm_plane *tegra_primary_plane_create(struct drm_device *drm,
 
 	drm_plane_helper_add(&plane->base, &tegra_plane_helper_funcs);
 	drm_plane_create_zpos_property(&plane->base, plane->index, 0, 255);
+
+	err = tegra_plane_create_blend_property(dc, plane);
+	if (err) {
+		drm_plane_cleanup(&plane->base);
+		kfree(plane);
+		return ERR_PTR(err);
+	}
 
 	err = drm_plane_create_rotation_property(&plane->base,
 						 DRM_MODE_ROTATE_0,
@@ -1275,7 +1299,7 @@ static struct drm_plane *tegra_dc_overlay_plane_create(struct drm_device *drm,
 {
 	unsigned long possible_crtcs = tegra_plane_get_possible_crtcs(drm);
 	struct tegra_plane *plane;
-	unsigned int num_formats;
+	unsigned int num_formats, zpos = index;
 	enum drm_plane_type type;
 	const u32 *formats;
 	int err;
@@ -1312,7 +1336,16 @@ static struct drm_plane *tegra_dc_overlay_plane_create(struct drm_device *drm,
 	}
 
 	drm_plane_helper_add(&plane->base, &tegra_plane_helper_funcs);
-	drm_plane_create_zpos_property(&plane->base, plane->index, 0, 255);
+	if (dc->soc->prefer_win_c_for_overlay)
+		zpos = cursor ? 2 : 1;
+	drm_plane_create_zpos_property(&plane->base, zpos, 0, 255);
+
+	err = tegra_plane_create_blend_property(dc, plane);
+	if (err) {
+		drm_plane_cleanup(&plane->base);
+		kfree(plane);
+		return ERR_PTR(err);
+	}
 
 	err = drm_plane_create_rotation_property(&plane->base,
 						 DRM_MODE_ROTATE_0,
@@ -1368,6 +1401,7 @@ static struct drm_plane *tegra_dc_add_shared_planes(struct drm_device *drm,
 static struct drm_plane *tegra_dc_add_planes(struct drm_device *drm,
 					     struct tegra_dc *dc)
 {
+	unsigned int first_overlay = dc->soc->prefer_win_c_for_overlay ? 2 : 1;
 	struct drm_plane *planes[2], *primary;
 	unsigned int planes_num;
 	unsigned int i;
@@ -1383,7 +1417,7 @@ static struct drm_plane *tegra_dc_add_planes(struct drm_device *drm,
 		planes_num = 1;
 
 	for (i = 0; i < planes_num; i++) {
-		planes[i] = tegra_dc_overlay_plane_create(drm, dc, 1 + i,
+		planes[i] = tegra_dc_overlay_plane_create(drm, dc, first_overlay + i,
 							  false);
 		if (IS_ERR(planes[i])) {
 			err = PTR_ERR(planes[i]);
@@ -2305,25 +2339,64 @@ static void tegra_crtc_atomic_enable(struct drm_crtc *crtc,
 	drm_crtc_vblank_on(crtc);
 }
 
+static void tegra_crtc_arm_event(struct drm_crtc_state *crtc_state)
+{
+	struct drm_crtc *crtc = crtc_state->crtc;
+	unsigned long flags;
+
+	if (!crtc_state->event)
+		return;
+
+	spin_lock_irqsave(&crtc->dev->event_lock, flags);
+
+	if (drm_crtc_vblank_get(crtc) != 0)
+		drm_crtc_send_vblank_event(crtc, crtc_state->event);
+	else
+		drm_crtc_arm_vblank_event(crtc, crtc_state->event);
+
+	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+	crtc_state->event = NULL;
+}
+
 static void tegra_crtc_atomic_begin(struct drm_crtc *crtc,
 				    struct drm_atomic_state *state)
 {
-	unsigned long flags;
+	struct drm_crtc_state *crtc_state = drm_atomic_get_new_crtc_state(state, crtc);
+
+	if (crtc_state->async_flip)
+		return;
 
 	tegra_crtc_update_memory_bandwidth(crtc, state, true);
+	tegra_crtc_arm_event(crtc_state);
+}
 
-	if (crtc->state->event) {
-		spin_lock_irqsave(&crtc->dev->event_lock, flags);
+static void tegra_crtc_async_flip(struct drm_crtc_state *crtc_state,
+				  struct drm_atomic_state *state)
+{
+	struct drm_plane *primary = crtc_state->crtc->primary;
+	struct drm_plane_state *plane_state = drm_atomic_get_new_plane_state(state, primary);
+	struct tegra_plane_state *tegra_state = to_tegra_plane_state(plane_state);
+	struct tegra_plane *plane = to_tegra_plane(primary);
+	struct tegra_dc *dc = plane->dc;
+	dma_addr_t address = tegra_state->iova[0] + plane_state->fb->offsets[0];
 
-		if (drm_crtc_vblank_get(crtc) != 0)
-			drm_crtc_send_vblank_event(crtc, crtc->state->event);
-		else
-			drm_crtc_arm_vblank_event(crtc, crtc->state->event);
+	/*
+	 * Tegra30 can update the active address without latching window
+	 * registers at vblank. The atomic tail waits for the next vblank
+	 * before unpinning the old framebuffer.
+	 */
+	tegra_dc_writel(dc, WRITE_MUX | READ_MUX, DC_CMD_STATE_ACCESS);
+	tegra_plane_writel(plane, lower_32_bits(address), DC_WINBUF_START_ADDR);
+	(void)tegra_plane_readl(plane, DC_WINBUF_START_ADDR);
+	tegra_dc_writel(dc, 0, DC_CMD_STATE_ACCESS);
+	(void)tegra_dc_readl(dc, DC_CMD_STATE_ACCESS);
 
-		spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
-
-		crtc->state->event = NULL;
-	}
+	/*
+	 * Retire the old buffer only after a subsequent blanking interval.
+	 * Arming after the posted write also avoids returning an event for a
+	 * vblank from before the address change.
+	 */
+	tegra_crtc_arm_event(crtc_state);
 }
 
 static void tegra_crtc_atomic_flush(struct drm_crtc *crtc,
@@ -2334,6 +2407,11 @@ static void tegra_crtc_atomic_flush(struct drm_crtc *crtc,
 	struct tegra_dc_state *dc_state = to_dc_state(crtc_state);
 	struct tegra_dc *dc = to_tegra_dc(crtc);
 	u32 value;
+
+	if (crtc_state->async_flip) {
+		tegra_crtc_async_flip(crtc_state, state);
+		return;
+	}
 
 	value = dc_state->planes << 8 | GENERAL_UPDATE;
 	tegra_dc_writel(dc, value, DC_CMD_STATE_CONTROL);
@@ -2518,10 +2596,54 @@ static int tegra_crtc_calculate_memory_bandwidth(struct drm_crtc *crtc,
 	return 0;
 }
 
+static int tegra_crtc_check_async_flip(struct drm_crtc_state *crtc_state,
+				       struct drm_atomic_state *state)
+{
+	struct drm_crtc *crtc = crtc_state->crtc;
+	struct drm_plane *primary = crtc->primary, *plane;
+	struct drm_plane_state *old_state = drm_atomic_get_old_plane_state(state, primary);
+	struct drm_plane_state *new_state = drm_atomic_get_new_plane_state(state, primary);
+	struct drm_plane_state *other_state;
+	struct drm_framebuffer *old_fb, *new_fb;
+	int i;
+
+	if (!crtc_state->active || drm_atomic_crtc_needs_modeset(crtc_state) ||
+	    !old_state || !new_state || old_state->crtc != crtc ||
+	    new_state->crtc != crtc || !old_state->visible || !new_state->visible ||
+	    !drm_rect_equals(&old_state->src, &new_state->src) ||
+	    !drm_rect_equals(&old_state->dst, &new_state->dst))
+		return -EINVAL;
+
+	for_each_new_plane_in_state(state, plane, other_state, i) {
+		if (plane != primary && other_state->crtc == crtc)
+			return -EINVAL;
+	}
+
+	/* Only the base address can change in a single active-register write. */
+	old_fb = old_state->fb;
+	new_fb = new_state->fb;
+	if (!old_fb || !new_fb || new_fb->format->num_planes != 1 ||
+	    old_fb->format->format != new_fb->format->format ||
+	    old_fb->pitches[0] != new_fb->pitches[0] ||
+	    old_fb->modifier != new_fb->modifier)
+		return -EINVAL;
+
+	if (new_fb->modifier == DRM_FORMAT_MOD_LINEAR &&
+	    tegra_fb_get_plane(old_fb, 0)->tiling.mode !=
+	    tegra_fb_get_plane(new_fb, 0)->tiling.mode)
+		return -EINVAL;
+
+	return 0;
+}
+
 static int tegra_crtc_atomic_check(struct drm_crtc *crtc,
 				   struct drm_atomic_state *state)
 {
+	struct drm_crtc_state *crtc_state = drm_atomic_get_new_crtc_state(state, crtc);
 	int err;
+
+	if (crtc_state->async_flip)
+		return tegra_crtc_check_async_flip(crtc_state, state);
 
 	err = tegra_crtc_calculate_memory_bandwidth(crtc, state);
 	if (err)
@@ -2686,8 +2808,10 @@ static int tegra_dc_init(struct host1x_client *client)
 			goto cleanup;
 		}
 	} else {
+		unsigned int cursor_window = dc->soc->prefer_win_c_for_overlay ? 1 : 2;
+
 		/* dedicate one overlay to mouse cursor */
-		cursor = tegra_dc_overlay_plane_create(drm, dc, 2, true);
+		cursor = tegra_dc_overlay_plane_create(drm, dc, cursor_window, true);
 		if (IS_ERR(cursor)) {
 			err = PTR_ERR(cursor);
 			goto cleanup;
@@ -2897,7 +3021,9 @@ static const struct tegra_dc_soc_info tegra30_dc_soc_info = {
 	.modifiers = tegra20_modifiers,
 	.has_win_a_without_filters = false,
 	.has_win_b_vfilter_mem_client = true,
-	.has_win_c_without_vert_filter = false,
+	.has_win_c_without_vert_filter = true,
+	/* Window C has twice the FIFO depth and suits full-width RGB overlays. */
+	.prefer_win_c_for_overlay = true,
 	.plane_tiled_memory_bandwidth_x2 = true,
 	.has_pll_d2_out0 = true,
 };

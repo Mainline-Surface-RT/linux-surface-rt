@@ -18,6 +18,7 @@
 #include <linux/i2c.h>
 #include <linux/input.h>
 #include <linux/pm_runtime.h>
+#include <linux/property.h>
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
 #include <linux/slab.h>
@@ -52,6 +53,8 @@ struct wm8962_priv {
 	struct wm8962_pdata pdata;
 	struct regmap *regmap;
 	struct snd_soc_component *component;
+	u32 dmic_startup_delay_ms;
+	bool dmic_settling;
 
 	int sysclk;
 	int sysclk_rate;
@@ -2166,6 +2169,33 @@ SOC_DAPM_SINGLE("IN4L Switch", WM8962_SPEAKER_MIXER_2, 1, 1, 0),
 SOC_DAPM_SINGLE("IN4R Switch", WM8962_SPEAKER_MIXER_2, 0, 1, 0),
 };
 
+static int wm8962_dmic_event(struct snd_soc_dapm_widget *w,
+			     struct snd_kcontrol *kcontrol, int event)
+{
+	struct snd_soc_component *component = snd_soc_dapm_to_component(w->dapm);
+	struct wm8962_priv *wm8962 = snd_soc_component_get_drvdata(component);
+
+	wm8962->dmic_settling = event == SND_SOC_DAPM_POST_PMU &&
+			       wm8962->dmic_startup_delay_ms;
+
+	return 0;
+}
+
+static int wm8962_adc_event(struct snd_soc_dapm_widget *w,
+			    struct snd_kcontrol *kcontrol, int event)
+{
+	struct snd_soc_component *component = snd_soc_dapm_to_component(w->dapm);
+	struct wm8962_priv *wm8962 = snd_soc_component_get_drvdata(component);
+
+	/* Wait once after the first ADC powers up on a cold digital capture path. */
+	if (wm8962->dmic_settling) {
+		msleep(wm8962->dmic_startup_delay_ms);
+		wm8962->dmic_settling = false;
+	}
+
+	return 0;
+}
+
 static const struct snd_soc_dapm_widget wm8962_dapm_widgets[] = {
 SND_SOC_DAPM_INPUT("IN1L"),
 SND_SOC_DAPM_INPUT("IN1R"),
@@ -2202,13 +2232,16 @@ SND_SOC_DAPM_MIXER("MIXINL", WM8962_PWR_MGMT_1, 5, 0,
 SND_SOC_DAPM_MIXER("MIXINR", WM8962_PWR_MGMT_1, 4, 0,
 		   mixinr, ARRAY_SIZE(mixinr)),
 
-SND_SOC_DAPM_AIF_IN("DMIC_ENA", NULL, 0, WM8962_PWR_MGMT_1, 10, 0),
+SND_SOC_DAPM_AIF_IN_E("DMIC_ENA", NULL, 0, WM8962_PWR_MGMT_1, 10, 0,
+		     wm8962_dmic_event, SND_SOC_DAPM_POST_PMU | SND_SOC_DAPM_POST_PMD),
 
 SND_SOC_DAPM_MUX("Input Mode L", SND_SOC_NOPM, 0, 0, &input_mode_mux),
 SND_SOC_DAPM_MUX("Input Mode R", SND_SOC_NOPM, 0, 0, &input_mode_mux),
 
-SND_SOC_DAPM_ADC("ADCL", "Capture", WM8962_PWR_MGMT_1, 3, 0),
-SND_SOC_DAPM_ADC("ADCR", "Capture", WM8962_PWR_MGMT_1, 2, 0),
+SND_SOC_DAPM_ADC_E("ADCL", "Capture", WM8962_PWR_MGMT_1, 3, 0,
+		  wm8962_adc_event, SND_SOC_DAPM_POST_PMU),
+SND_SOC_DAPM_ADC_E("ADCR", "Capture", WM8962_PWR_MGMT_1, 2, 0,
+		  wm8962_adc_event, SND_SOC_DAPM_POST_PMU),
 
 SND_SOC_DAPM_MUX("STL", SND_SOC_NOPM, 0, 0, &stl_mux),
 SND_SOC_DAPM_MUX("STR", SND_SOC_NOPM, 0, 0, &str_mux),
@@ -2470,13 +2503,15 @@ static const int sysclk_rates[] = {
 
 static void wm8962_configure_bclk(struct snd_soc_component *component)
 {
-	struct snd_soc_dapm_context *dapm = snd_soc_component_to_dapm(component);
 	struct wm8962_priv *wm8962 = snd_soc_component_get_drvdata(component);
 	int best, min_diff, diff;
 	int dspclk, i;
 	int clocking2 = 0;
 	int clocking4 = 0;
 	int aif2 = 0;
+	unsigned int sysclk;
+	bool sysclk_off;
+	int ret;
 
 	if (!wm8962->sysclk_rate) {
 		dev_dbg(component->dev, "No SYSCLK configured\n");
@@ -2506,11 +2541,18 @@ static void wm8962_configure_bclk(struct snd_soc_component *component)
 	snd_soc_component_update_bits(component, WM8962_CLOCKING_4,
 			    WM8962_SYSCLK_RATE_MASK, clocking4);
 
-	/* DSPCLK_DIV can be only generated correctly after enabling SYSCLK.
-	 * So we here provisionally enable it and then disable it afterward
-	 * if current bias_level hasn't reached SND_SOC_BIAS_ON.
+	/*
+	 * DSPCLK_DIV needs SYSCLK to be enabled. Microphone detection can
+	 * already have enabled SYSCLK below SND_SOC_BIAS_ON, so preserve
+	 * the actual clock state.
 	 */
-	if (snd_soc_dapm_get_bias_level(dapm) != SND_SOC_BIAS_ON)
+	ret = regmap_read(wm8962->regmap, WM8962_CLOCKING2, &sysclk);
+	if (ret) {
+		dev_err(component->dev, "Failed to read SYSCLK state: %d\n", ret);
+		return;
+	}
+	sysclk_off = !(sysclk & WM8962_SYSCLK_ENA);
+	if (sysclk_off)
 		snd_soc_component_update_bits(component, WM8962_CLOCKING2,
 				WM8962_SYSCLK_ENA_MASK, WM8962_SYSCLK_ENA);
 
@@ -2524,7 +2566,7 @@ static void wm8962_configure_bclk(struct snd_soc_component *component)
 	usleep_range(500, 1000);
 	dspclk = snd_soc_component_read(component, WM8962_CLOCKING1);
 
-	if (snd_soc_dapm_get_bias_level(dapm) != SND_SOC_BIAS_ON)
+	if (sysclk_off)
 		snd_soc_component_update_bits(component, WM8962_CLOCKING2,
 				WM8962_SYSCLK_ENA_MASK, 0);
 
@@ -3680,6 +3722,8 @@ static int wm8962_i2c_probe(struct i2c_client *i2c)
 	INIT_DELAYED_WORK(&wm8962->mic_work, wm8962_mic_work);
 	init_completion(&wm8962->fll_lock);
 	wm8962->irq = i2c->irq;
+	device_property_read_u32(&i2c->dev, "wlf,dmic-startup-delay-ms",
+				 &wm8962->dmic_startup_delay_ms);
 
 	/* If platform data was supplied, update the default data in priv */
 	if (pdata) {

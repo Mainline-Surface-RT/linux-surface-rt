@@ -6,6 +6,7 @@
 #include <linux/bitmap.h>
 #include <linux/clk.h>
 #include <linux/delay.h>
+#include <linux/dma-buf.h>
 #include <linux/host1x.h>
 #include <linux/lcm.h>
 #include <linux/list.h>
@@ -13,6 +14,7 @@
 #include <linux/of.h>
 #include <linux/of_graph.h>
 #include <linux/of_platform.h>
+#include <linux/of_reserved_mem.h>
 #include <linux/platform_device.h>
 #include <linux/regulator/consumer.h>
 #include <linux/pm_runtime.h>
@@ -80,8 +82,8 @@ static int tegra_get_format_idx_by_code(struct tegra_vi *vi,
 static u32 tegra_get_format_fourcc_by_idx(struct tegra_vi *vi,
 					  unsigned int index)
 {
-	if (index >= vi->soc->nformats)
-		return -EINVAL;
+	if (WARN_ON_ONCE(index >= vi->soc->nformats))
+		return vi->soc->video_formats[0].fourcc;
 
 	return vi->soc->video_formats[index].fourcc;
 }
@@ -160,8 +162,8 @@ static void tegra_channel_buffer_queue(struct vb2_buffer *vb)
 	wake_up_interruptible(&chan->start_wait);
 }
 
-struct v4l2_subdev *
-tegra_channel_get_remote_csi_subdev(struct tegra_vi_channel *chan)
+static struct v4l2_subdev *
+tegra_channel_get_remote_bridge_subdev(struct tegra_vi_channel *chan)
 {
 	struct media_pad *pad;
 
@@ -182,7 +184,7 @@ tegra_channel_get_remote_source_subdev(struct tegra_vi_channel *chan)
 	struct v4l2_subdev *subdev;
 	struct media_entity *entity;
 
-	subdev = tegra_channel_get_remote_csi_subdev(chan);
+	subdev = tegra_channel_get_remote_bridge_subdev(chan);
 	if (!subdev)
 		return NULL;
 
@@ -204,7 +206,7 @@ static int tegra_channel_enable_stream(struct tegra_vi_channel *chan)
 	struct v4l2_subdev *subdev;
 	int ret;
 
-	subdev = tegra_channel_get_remote_csi_subdev(chan);
+	subdev = tegra_channel_get_remote_bridge_subdev(chan);
 	ret = v4l2_subdev_call(subdev, video, s_stream, true);
 	if (ret < 0 && ret != -ENOIOCTLCMD)
 		return ret;
@@ -217,7 +219,7 @@ static int tegra_channel_disable_stream(struct tegra_vi_channel *chan)
 	struct v4l2_subdev *subdev;
 	int ret;
 
-	subdev = tegra_channel_get_remote_csi_subdev(chan);
+	subdev = tegra_channel_get_remote_bridge_subdev(chan);
 	ret = v4l2_subdev_call(subdev, video, s_stream, false);
 	if (ret < 0 && ret != -ENOIOCTLCMD)
 		return ret;
@@ -260,32 +262,105 @@ void tegra_channel_release_buffers(struct tegra_vi_channel *chan,
 static int tegra_channel_start_streaming(struct vb2_queue *vq, u32 count)
 {
 	struct tegra_vi_channel *chan = vb2_get_drv_priv(vq);
+	struct tegra_vi *vi = chan->vi;
 	int ret;
 
-	ret = pm_runtime_resume_and_get(chan->vi->dev);
-	if (ret < 0) {
-		dev_err(chan->vi->dev, "failed to get runtime PM: %d\n", ret);
-		return ret;
+	if (vi->exclusive_channels && atomic_cmpxchg(&vi->active_capture, 0, 1)) {
+		tegra_channel_release_buffers(chan, VB2_BUF_STATE_QUEUED);
+		return -EBUSY;
 	}
 
-	ret = chan->vi->ops->vi_start_streaming(vq, count);
-	if (ret < 0)
-		pm_runtime_put(chan->vi->dev);
+	ret = pm_runtime_resume_and_get(vi->dev);
+	if (ret < 0) {
+		dev_err(vi->dev, "failed to get runtime PM: %d\n", ret);
+		tegra_channel_release_buffers(chan, VB2_BUF_STATE_QUEUED);
+		goto release_slot;
+	}
 
+	ret = vi->ops->vi_start_streaming(vq, count);
+	if (ret >= 0)
+		return ret;
+
+	pm_runtime_put(vi->dev);
+release_slot:
+	if (vi->exclusive_channels)
+		atomic_set(&vi->active_capture, 0);
 	return ret;
 }
 
 static void tegra_channel_stop_streaming(struct vb2_queue *vq)
 {
 	struct tegra_vi_channel *chan = vb2_get_drv_priv(vq);
+	struct tegra_vi *vi = chan->vi;
 
-	chan->vi->ops->vi_stop_streaming(vq);
-	pm_runtime_put(chan->vi->dev);
+	vi->ops->vi_stop_streaming(vq);
+	pm_runtime_put(vi->dev);
+	if (vi->exclusive_channels)
+		atomic_set(&vi->active_capture, 0);
+}
+
+/*
+ * Tegra20/30 VI places RAW10 bits 9:3 at 14:8 and 2:0 at 6:4.
+ * V4L2's 16-bit Bayer formats place all ten bits at 9:0.
+ * Normalize after the capture completed and videobuf2 synced for CPU.
+ */
+static void tegra_channel_buffer_finish(struct vb2_buffer *vb)
+{
+	struct tegra_vi_channel *chan = vb2_get_drv_priv(vb->vb2_queue);
+	const struct v4l2_pix_format *fmt = &chan->format;
+	struct dma_buf *dbuf = vb->planes[0].dbuf;
+	__le16 samples[128];
+	__le16 *data;
+	unsigned int x, y, stride;
+
+	if (vb->state != VB2_BUF_STATE_DONE || !chan->vi->soc->packed_raw10)
+		return;
+
+	switch (fmt->pixelformat) {
+	case V4L2_PIX_FMT_SBGGR10:
+	case V4L2_PIX_FMT_SGBRG10:
+	case V4L2_PIX_FMT_SGRBG10:
+	case V4L2_PIX_FMT_SRGGB10:
+		break;
+	default:
+		return;
+	}
+
+	data = vb2_plane_vaddr(vb, 0);
+	if (!data || (dbuf && dma_buf_begin_cpu_access(dbuf, DMA_BIDIRECTIONAL))) {
+		vb->state = VB2_BUF_STATE_ERROR;
+		return;
+	}
+
+	stride = fmt->bytesperline / sizeof(*data);
+	for (y = 0; y < fmt->height; ++y) {
+		/* Bulk reads and writes avoid per-pixel uncached DMA accesses. */
+		for (x = 0; x < fmt->width; x += ARRAY_SIZE(samples)) {
+			unsigned int count = min_t(unsigned int, fmt->width - x,
+						   ARRAY_SIZE(samples));
+			size_t len = count * sizeof(*samples);
+			unsigned int i;
+
+			memcpy(samples, data + x, len);
+			for (i = 0; i < count; ++i) {
+				u16 value = le16_to_cpu(samples[i]);
+
+				samples[i] = cpu_to_le16(((value >> 5) & 0x3f8) |
+							 ((value >> 4) & 7));
+			}
+			memcpy(data + x, samples, len);
+		}
+		data += stride;
+	}
+
+	if (dbuf && dma_buf_end_cpu_access(dbuf, DMA_BIDIRECTIONAL))
+		vb->state = VB2_BUF_STATE_ERROR;
 }
 
 static const struct vb2_ops tegra_channel_queue_qops = {
 	.queue_setup = tegra_channel_queue_setup,
 	.buf_prepare = tegra_channel_buffer_prepare,
+	.buf_finish = tegra_channel_buffer_finish,
 	.buf_queue = tegra_channel_buffer_queue,
 	.start_streaming = tegra_channel_start_streaming,
 	.stop_streaming = tegra_channel_stop_streaming,
@@ -396,6 +471,20 @@ static int tegra_channel_enum_format(struct file *file, void *fh,
 	unsigned int index = 0, i;
 	unsigned long *fmts_bitmap = chan->tpg_fmts_bitmap;
 
+	if (f->mbus_code) {
+		int match = -1;
+
+		for (i = 0; i <= f->index; i++) {
+			match = tegra_get_format_idx_by_code(chan->vi, f->mbus_code,
+							     match + 1);
+			if (match < 0)
+				return -EINVAL;
+		}
+
+		f->pixelformat = tegra_get_format_fourcc_by_idx(chan->vi, match);
+		return 0;
+	}
+
 	if (!IS_ENABLED(CONFIG_VIDEO_TEGRA_TPG))
 		fmts_bitmap = chan->fmts_bitmap;
 
@@ -476,17 +565,11 @@ static int __tegra_channel_try_format(struct tegra_vi_channel *chan,
 	fse.code = fmtinfo->code;
 	ret = v4l2_subdev_call(subdev, pad, enum_frame_size, sd_state, &fse);
 	if (ret) {
-		if (!v4l2_subdev_has_op(subdev, pad, get_selection)) {
+		if (!v4l2_subdev_has_op(subdev, pad, get_selection) ||
+		    v4l2_subdev_call(subdev, pad, get_selection, NULL, &sdsel)) {
 			try_crop->width = 0;
 			try_crop->height = 0;
 		} else {
-			ret = v4l2_subdev_call(subdev, pad, get_selection,
-					       NULL, &sdsel);
-			if (ret) {
-				ret = -EINVAL;
-				goto out_free;
-			}
-
 			try_crop->width = sdsel.r.width;
 			try_crop->height = sdsel.r.height;
 		}
@@ -498,6 +581,17 @@ static int __tegra_channel_try_format(struct tegra_vi_channel *chan,
 	ret = v4l2_subdev_call(subdev, pad, set_fmt, sd_state, &fmt);
 	if (ret < 0)
 		goto out_free;
+
+	if (fmt.format.code != fmtinfo->code) {
+		int match = tegra_get_format_idx_by_code(chan->vi, fmt.format.code, 0);
+
+		if (match < 0) {
+			ret = -EINVAL;
+			goto out_free;
+		}
+		pix->pixelformat = tegra_get_format_fourcc_by_idx(chan->vi, match);
+		fmtinfo = tegra_get_format_by_fourcc(chan->vi, pix->pixelformat);
+	}
 
 	v4l2_fill_pix_format(pix, &fmt.format);
 	chan->vi->ops->vi_fmt_align(pix, fmtinfo->bpp);
@@ -968,6 +1062,7 @@ static int tegra_channel_setup_ctrl_handler(struct tegra_vi_channel *chan)
 	}
 #else
 	struct v4l2_subdev *subdev;
+	struct v4l2_ctrl *hflip, *vflip;
 
 	/* custom control */
 	v4l2_ctrl_new_custom(&chan->ctrl_handler, &syncpt_timeout_ctrl, NULL);
@@ -993,11 +1088,13 @@ static int tegra_channel_setup_ctrl_handler(struct tegra_vi_channel *chan)
 		return ret;
 	}
 
-	if (chan->vi->soc->has_h_v_flip) {
+	hflip = v4l2_ctrl_find(subdev->ctrl_handler, V4L2_CID_HFLIP);
+	if (chan->vi->soc->has_h_v_flip && !hflip)
 		v4l2_ctrl_new_std(&chan->ctrl_handler, &vi_ctrl_ops, V4L2_CID_HFLIP, 0, 1, 1, 0);
-		v4l2_ctrl_new_std(&chan->ctrl_handler, &vi_ctrl_ops, V4L2_CID_VFLIP, 0, 1, 1, 0);
-	}
 
+	vflip = v4l2_ctrl_find(subdev->ctrl_handler, V4L2_CID_VFLIP);
+	if (chan->vi->soc->has_h_v_flip && !vflip)
+		v4l2_ctrl_new_std(&chan->ctrl_handler, &vi_ctrl_ops, V4L2_CID_VFLIP, 0, 1, 1, 0);
 #endif
 
 	/* setup the controls */
@@ -1165,6 +1262,8 @@ static int tegra_channel_init(struct tegra_vi_channel *chan)
 	chan->video.device_caps = V4L2_CAP_VIDEO_CAPTURE |
 				  V4L2_CAP_STREAMING |
 				  V4L2_CAP_READWRITE;
+	if (!IS_ENABLED(CONFIG_VIDEO_TEGRA_TPG))
+		chan->video.device_caps |= V4L2_CAP_IO_MC;
 	video_set_drvdata(&chan->video, chan);
 
 	chan->queue.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
@@ -1260,6 +1359,7 @@ static int tegra_vi_channels_alloc(struct tegra_vi *vi)
 	struct device_node *parent;
 	struct v4l2_fwnode_endpoint v4l2_ep = { .bus_type = 0 };
 	unsigned int lanes;
+	int err;
 	int ret = 0;
 
 	ports = of_get_child_by_name(node, "ports");
@@ -1270,8 +1370,8 @@ static int tegra_vi_channels_alloc(struct tegra_vi *vi)
 		if (!of_node_name_eq(port, "port"))
 			continue;
 
-		ret = of_property_read_u32(port, "reg", &port_num);
-		if (ret < 0)
+		err = of_property_read_u32(port, "reg", &port_num);
+		if (err < 0)
 			continue;
 
 		if (port_num > vi->soc->vi_max_channels) {
@@ -1292,10 +1392,10 @@ static int tegra_vi_channels_alloc(struct tegra_vi *vi)
 
 		ep = of_graph_get_endpoint_by_regs(parent, 0, 0);
 		of_node_put(parent);
-		ret = v4l2_fwnode_endpoint_parse(of_fwnode_handle(ep),
+		err = v4l2_fwnode_endpoint_parse(of_fwnode_handle(ep),
 						 &v4l2_ep);
 		of_node_put(ep);
-		if (ret)
+		if (err)
 			continue;
 
 		lanes = v4l2_ep.bus.mipi_csi2.num_data_lanes;
@@ -1421,29 +1521,19 @@ static int __maybe_unused vi_runtime_resume(struct device *dev)
 	struct tegra_vi *vi = dev_get_drvdata(dev);
 	int ret;
 
-	ret = regulator_enable(vi->vdd);
-	if (ret) {
-		dev_err(dev, "failed to enable VDD supply: %d\n", ret);
-		return ret;
-	}
-
 	ret = clk_set_rate(vi->clk, vi->soc->vi_max_clk_hz);
 	if (ret) {
 		dev_err(dev, "failed to set vi clock rate: %d\n", ret);
-		goto disable_vdd;
+		return ret;
 	}
 
 	ret = clk_prepare_enable(vi->clk);
 	if (ret) {
 		dev_err(dev, "failed to enable vi clock: %d\n", ret);
-		goto disable_vdd;
+		return ret;
 	}
 
 	return 0;
-
-disable_vdd:
-	regulator_disable(vi->vdd);
-	return ret;
 }
 
 static int __maybe_unused vi_runtime_suspend(struct device *dev)
@@ -1451,8 +1541,6 @@ static int __maybe_unused vi_runtime_suspend(struct device *dev)
 	struct tegra_vi *vi = dev_get_drvdata(dev);
 
 	clk_disable_unprepare(vi->clk);
-
-	regulator_disable(vi->vdd);
 
 	return 0;
 }
@@ -1483,7 +1571,6 @@ static int tegra_vi_graph_build(struct tegra_vi_channel *chan,
 	struct tegra_vi *vi = chan->vi;
 	struct tegra_vi_graph_entity *ent;
 	struct fwnode_handle *ep = NULL;
-	struct v4l2_fwnode_link link;
 	struct media_entity *local = entity->entity;
 	struct media_entity *remote;
 	struct media_pad *local_pad;
@@ -1493,70 +1580,64 @@ static int tegra_vi_graph_build(struct tegra_vi_channel *chan,
 
 	dev_dbg(vi->dev, "creating links for entity %s\n", local->name);
 
-	while (1) {
-		ep = fwnode_graph_get_next_endpoint(entity->asd.match.fwnode,
-						    ep);
-		if (!ep)
-			break;
+	fwnode_graph_for_each_endpoint(entity->asd.match.fwnode, ep) {
+		struct fwnode_handle *remote_parent __free(fwnode_handle) = NULL;
+		struct fwnode_handle *sink_ep __free(fwnode_handle) = NULL;
+		int src_idx, sink_idx;
 
-		ret = v4l2_fwnode_parse_link(ep, &link);
-		if (ret < 0) {
-			dev_err(vi->dev, "failed to parse link for %pOF: %d\n",
-				to_of_node(ep), ret);
+		src_idx = media_entity_get_fwnode_pad(local, ep,
+						      MEDIA_PAD_FL_SOURCE);
+		if (src_idx < 0) {
+			dev_dbg(vi->dev, "no source pad found for %pfw\n", ep);
 			continue;
 		}
 
-		if (link.local_port >= local->num_pads) {
-			dev_err(vi->dev, "invalid port number %u on %pOF\n",
-				link.local_port, to_of_node(link.local_node));
-			v4l2_fwnode_put_link(&link);
-			ret = -EINVAL;
-			break;
+		remote_parent = fwnode_graph_get_remote_port_parent(ep);
+		if (!remote_parent) {
+			dev_dbg(vi->dev, "no remote parent found for %pfw\n",
+				ep);
+			continue;
 		}
 
-		local_pad = &local->pads[link.local_port];
+		local_pad = &local->pads[src_idx];
 		/* Remote node is vi node. So use channel video entity and pad
 		 * as remote/sink.
 		 */
-		if (link.remote_node == of_fwnode_handle(vi->dev->of_node)) {
+		if (remote_parent == of_fwnode_handle(vi->dev->of_node)) {
 			remote = &chan->video.entity;
 			remote_pad = &chan->pad;
 			goto create_link;
 		}
 
-		/*
-		 * Skip sink ports, they will be processed from the other end
-		 * of the link.
-		 */
-		if (local_pad->flags & MEDIA_PAD_FL_SINK) {
-			dev_dbg(vi->dev, "skipping sink port %pOF:%u\n",
-				to_of_node(link.local_node), link.local_port);
-			v4l2_fwnode_put_link(&link);
-			continue;
-		}
-
 		/* find the remote entity from notifier list */
 		ent = tegra_vi_graph_find_entity(&chan->notifier.done_list,
-						 link.remote_node);
+						 remote_parent);
 		if (!ent) {
-			dev_err(vi->dev, "no entity found for %pOF\n",
-				to_of_node(link.remote_node));
-			v4l2_fwnode_put_link(&link);
+			fwnode_handle_put(ep);
+			dev_err(vi->dev, "no entity found for %pfw\n",
+				remote_parent);
 			ret = -ENODEV;
 			break;
 		}
 
 		remote = ent->entity;
-		if (link.remote_port >= remote->num_pads) {
-			dev_err(vi->dev, "invalid port number %u on %pOF\n",
-				link.remote_port,
-				to_of_node(link.remote_node));
-			v4l2_fwnode_put_link(&link);
-			ret = -EINVAL;
-			break;
+
+		sink_ep = fwnode_graph_get_remote_endpoint(ep);
+		if (!sink_ep) {
+			dev_dbg(vi->dev, "no sink ep found for %pfw\n",
+				ep);
+			continue;
 		}
 
-		remote_pad = &remote->pads[link.remote_port];
+		sink_idx = media_entity_get_fwnode_pad(remote, sink_ep,
+						       MEDIA_PAD_FL_SINK);
+		if (sink_idx < 0) {
+			dev_dbg(vi->dev, "no sink pad found for %pfw\n",
+				sink_ep);
+			continue;
+		}
+
+		remote_pad = &remote->pads[sink_idx];
 
 create_link:
 		dev_dbg(vi->dev, "creating %s:%u -> %s:%u link\n",
@@ -1566,8 +1647,8 @@ create_link:
 		ret = media_create_pad_link(local, local_pad->index,
 					    remote, remote_pad->index,
 					    link_flags);
-		v4l2_fwnode_put_link(&link);
 		if (ret < 0) {
+			fwnode_handle_put(ep);
 			dev_err(vi->dev,
 				"failed to create %s:%u -> %s:%u link: %d\n",
 				local->name, local_pad->index,
@@ -1576,7 +1657,6 @@ create_link:
 		}
 	}
 
-	fwnode_handle_put(ep);
 	return ret;
 }
 
@@ -1634,11 +1714,11 @@ static int tegra_vi_graph_notify_complete(struct v4l2_async_notifier *notifier)
 		goto unregister_video;
 	}
 
-	subdev = tegra_channel_get_remote_csi_subdev(chan);
+	subdev = tegra_channel_get_remote_bridge_subdev(chan);
 	if (!subdev) {
 		ret = -ENODEV;
 		dev_err(vi->dev,
-			"failed to get remote csi subdev: %d\n", ret);
+			"failed to get remote bridge subdev: %d\n", ret);
 		goto unregister_video;
 	}
 
@@ -1646,6 +1726,10 @@ static int tegra_vi_graph_notify_complete(struct v4l2_async_notifier *notifier)
 
 	subdev = tegra_channel_get_remote_source_subdev(chan);
 	v4l2_set_subdev_hostdata(subdev, chan);
+
+	ret = v4l2_device_register_subdev_nodes(chan->video.v4l2_dev);
+	if (ret)
+		goto unregister_video;
 
 	return 0;
 
@@ -1876,6 +1960,11 @@ static const struct host1x_client_ops vi_client_ops = {
 	.exit = tegra_vi_exit,
 };
 
+static void tegra_vi_release_dma_pool(void *dev)
+{
+	of_reserved_mem_device_release(dev);
+}
+
 static int tegra_vi_probe(struct platform_device *pdev)
 {
 	struct tegra_vi *vi;
@@ -1898,17 +1987,25 @@ static int tegra_vi_probe(struct platform_device *pdev)
 		return ret;
 	}
 
-	vi->vdd = devm_regulator_get(&pdev->dev, "avdd-dsi-csi");
-	if (IS_ERR(vi->vdd)) {
-		ret = PTR_ERR(vi->vdd);
-		dev_err(&pdev->dev, "failed to get VDD supply: %d\n", ret);
-		return ret;
-	}
-
 	if (!pdev->dev.pm_domain) {
 		ret = -ENOENT;
 		dev_warn(&pdev->dev, "PM domain is not attached: %d\n", ret);
 		return ret;
+	}
+
+	/*
+	 * Some boards reserve a coherent pool for VI, where capture buffers
+	 * must remain contiguous even when display clients are using CMA.
+	 */
+	if (of_property_present(pdev->dev.of_node, "memory-region")) {
+		ret = of_reserved_mem_device_init(&pdev->dev);
+		if (ret)
+			return dev_err_probe(&pdev->dev, ret, "failed to attach DMA pool\n");
+
+		ret = devm_add_action_or_reset(&pdev->dev, tegra_vi_release_dma_pool,
+					      &pdev->dev);
+		if (ret)
+			return ret;
 	}
 
 	ret = devm_of_platform_populate(&pdev->dev);
@@ -1920,6 +2017,12 @@ static int tegra_vi_probe(struct platform_device *pdev)
 
 	vi->dev = &pdev->dev;
 	vi->ops = vi->soc->ops;
+	/*
+	 * Both OV9726 modules on Surface RT share an I2C address. The board
+	 * selects the active sensor with its power-down pins.
+	 */
+	vi->exclusive_channels = of_machine_is_compatible("microsoft,surface-rt");
+	atomic_set(&vi->active_capture, 0);
 	platform_set_drvdata(pdev, vi);
 	pm_runtime_enable(&pdev->dev);
 
@@ -1959,7 +2062,7 @@ static void tegra_vi_remove(struct platform_device *pdev)
 }
 
 static const struct of_device_id tegra_vi_of_id_table[] = {
-#if defined(CONFIG_ARCH_TEGRA_2x_SOC)
+#if defined(CONFIG_ARCH_TEGRA_2x_SOC) || defined(CONFIG_ARCH_TEGRA_3x_SOC)
 	{ .compatible = "nvidia,tegra20-vi",  .data = &tegra20_vi_soc },
 #endif
 #if defined(CONFIG_ARCH_TEGRA_210_SOC)
@@ -1982,3 +2085,5 @@ struct platform_driver tegra_vi_driver = {
 	.probe = tegra_vi_probe,
 	.remove = tegra_vi_remove,
 };
+
+MODULE_IMPORT_NS("DMA_BUF");

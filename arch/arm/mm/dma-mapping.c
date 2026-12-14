@@ -31,6 +31,7 @@
 #include <asm/tlbflush.h>
 #include <asm/mach/arch.h>
 #include <asm/dma-iommu.h>
+#include <asm/dma-wc.h>
 #include <asm/mach/map.h>
 #include <asm/system_info.h>
 #include <asm/xen/xen-ops.h>
@@ -670,6 +671,36 @@ static void dma_cache_maint_page(phys_addr_t phys, size_t size,
 		left -= len;
 	} while (left);
 }
+
+static void dma_flush_alias(const void *addr, size_t size, int direction)
+{
+	dmac_flush_range(addr, addr + size);
+}
+
+/*
+ * Prepare freshly initialized pages for their first write-combined mapping.
+ * No cacheable user mapping or device may access these pages during the
+ * transition. For direct DMA, the subsequent mapping can skip cache sync.
+ */
+bool arm_dma_prepare_wc_sg(struct device *dev, struct sg_table *sgt)
+{
+	struct scatterlist *sg;
+	unsigned int i;
+
+	if (get_dma_ops(dev) || dev_is_dma_coherent(dev) || IS_ENABLED(CONFIG_SWIOTLB))
+		return false;
+
+	for_each_sgtable_sg(sgt, sg, i) {
+		phys_addr_t phys = sg_phys(sg);
+
+		dma_cache_maint_page(phys, sg->length, DMA_BIDIRECTIONAL,
+				     dma_flush_alias);
+		outer_flush_range(phys, phys + sg->length);
+	}
+
+	return true;
+}
+EXPORT_SYMBOL_GPL(arm_dma_prepare_wc_sg);
 
 /*
  * Make an area consistent for devices.

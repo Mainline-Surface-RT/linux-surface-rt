@@ -1542,6 +1542,9 @@ int mwifiex_get_chan_info(struct mwifiex_private *priv,
 {
 	int status = 0;
 
+	if (READ_ONCE(priv->sta_configure_unsupported))
+		return -EOPNOTSUPP;
+
 	status = mwifiex_send_cmd(priv, HostCmd_CMD_STA_CONFIGURE,
 				  HostCmd_ACT_GEN_GET, 0, channel_band,
 				  MWIFIEX_SYNC_CMD);

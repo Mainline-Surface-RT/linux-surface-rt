@@ -427,12 +427,16 @@ static int tps65910_power_off(struct sys_off_data *data)
 {
 	struct i2c_client *tps65910_i2c_client = data->cb_data;
 	struct tps65910 *tps65910;
+	int ret;
 
 	tps65910 = dev_get_drvdata(&tps65910_i2c_client->dev);
 
-	regmap_update_bits(tps65910->regmap, TPS65910_DEVCTRL,
+	ret = regmap_update_bits(tps65910->regmap, TPS65910_DEVCTRL,
 			   DEVCTRL_DEV_OFF_MASK | DEVCTRL_DEV_ON_MASK,
 			   DEVCTRL_DEV_OFF_MASK);
+
+	if (ret)
+		dev_err(tps65910->dev, "power_off: DEVCTRL write failed: %d\n", ret);
 
 	return NOTIFY_DONE;
 }
@@ -441,12 +445,18 @@ static int tps65910_restart(struct sys_off_data *data)
 {
 	struct i2c_client *tps65910_i2c_client = data->cb_data;
 	struct tps65910 *tps65910;
+	int ret;
 
 	tps65910 = dev_get_drvdata(&tps65910_i2c_client->dev);
 
-	regmap_update_bits(tps65910->regmap, TPS65910_DEVCTRL,
+	ret = regmap_update_bits(tps65910->regmap, TPS65910_DEVCTRL,
 			   DEVCTRL_DEV_OFF_RST_MASK | DEVCTRL_DEV_ON_MASK,
 			   DEVCTRL_DEV_OFF_RST_MASK);
+
+	if (ret)
+		dev_err(tps65910->dev, "restart: DEVCTRL write failed: %d\n", ret);
+	else
+		dev_emerg(tps65910->dev, "restart: DEVCTRL write completed\n");
 
 	return NOTIFY_DONE;
 }

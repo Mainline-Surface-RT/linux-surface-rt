@@ -6,6 +6,7 @@
  *
  */
 
+#include <linux/dma-mapping.h>
 #include <linux/iopoll.h>
 #include <linux/pm_runtime.h>
 #include <linux/reset.h>
@@ -18,11 +19,17 @@
 
 #define FLAG_B_FRAME		0x1
 #define FLAG_REFERENCE		0x2
+#define FLAG_LONG_TERM		0x4
 
 struct tegra_vde_h264_decoder_ctx {
 	unsigned int dpb_frames_nb;
 	unsigned int dpb_ref_frames_with_earlier_poc_nb;
+	u8 b1_slots[V4L2_H264_NUM_DPB_ENTRIES];
 	unsigned int baseline_profile;
+	bool native_h264;
+	bool cabac;
+	bool transform_8x8;
+	const struct v4l2_ctrl_h264_scaling_matrix *scaling;
 	unsigned int level_idc;
 	unsigned int log2_max_pic_order_cnt_lsb;
 	unsigned int log2_max_frame_num;
@@ -34,6 +41,9 @@ struct tegra_vde_h264_decoder_ctx {
 	unsigned int deblocking_filter_control_present_flag;
 	unsigned int constrained_intra_pred_flag;
 	unsigned int chroma_qp_index_offset;
+	unsigned int second_chroma_qp_index_offset;
+	unsigned int weighted_pred;
+	unsigned int weighted_bipred_idc;
 	unsigned int pic_order_present_flag;
 	unsigned int num_ref_idx_l0_active_minus1;
 	unsigned int num_ref_idx_l1_active_minus1;
@@ -55,28 +65,45 @@ static int tegra_vde_wait_mbe(struct tegra_vde *vde)
 
 static int tegra_vde_setup_mbe_frame_idx(struct tegra_vde *vde,
 					 unsigned int refs_nb,
-					 bool setup_refs)
+					 bool setup_refs, bool native_h264)
 {
 	u32 value, frame_idx_enb_mask = 0;
 	unsigned int frame_idx;
 	unsigned int idx;
 	int err;
 
-	tegra_vde_writel(vde, 0xD0000000 | (0 << 23), vde->mbe, 0x80);
-	tegra_vde_writel(vde, 0xD0200000 | (0 << 23), vde->mbe, 0x80);
+	if (native_h264) {
+		/* The two-word CAVLC setup clears the POC pairs which
+		 * the MBE uses for implicit weighted biprediction.
+		 */
+		for (frame_idx = 0; frame_idx <= refs_nb; frame_idx++) {
+			const struct tegra_video_frame *frame = &vde->frames[frame_idx];
 
-	err = tegra_vde_wait_mbe(vde);
-	if (err)
-		return err;
+			tegra_vde_writel(vde, 0xd0050000 | (frame_idx << 23), vde->mbe, 0x80);
+			tegra_vde_writel(vde, frame->top_poc, vde->mbe, 0x80);
+			tegra_vde_writel(vde, frame->bottom_poc, vde->mbe, 0x80);
+			err = tegra_vde_wait_mbe(vde);
+			if (err)
+				return err;
+		}
+	} else {
+		tegra_vde_writel(vde, 0xd0000000, vde->mbe, 0x80);
+		tegra_vde_writel(vde, 0xd0200000, vde->mbe, 0x80);
+		err = tegra_vde_wait_mbe(vde);
+		if (err)
+			return err;
+	}
 
 	if (!setup_refs)
 		return 0;
 
 	for (idx = 0, frame_idx = 1; idx < refs_nb; idx++, frame_idx++) {
-		tegra_vde_writel(vde, 0xD0000000 | (frame_idx << 23),
-				 vde->mbe, 0x80);
-		tegra_vde_writel(vde, 0xD0200000 | (frame_idx << 23),
-				 vde->mbe, 0x80);
+		if (!native_h264) {
+			tegra_vde_writel(vde, 0xD0000000 | (frame_idx << 23),
+					 vde->mbe, 0x80);
+			tegra_vde_writel(vde, 0xD0200000 | (frame_idx << 23),
+					 vde->mbe, 0x80);
+		}
 
 		frame_idx_enb_mask |= frame_idx << (6 * (idx % 4));
 
@@ -193,10 +220,19 @@ static void tegra_vde_setup_iram_entry(struct tegra_vde *vde,
 	iram_tables[0x20 * table + row * 2 + 1] = value2;
 }
 
+static u32 tegra_vde_h264_frame_ref(const struct tegra_video_frame *frame,
+				   unsigned int slot)
+{
+	return (slot << 26) | BIT(25) |
+	       ((frame->flags & FLAG_LONG_TERM) ? 0 : BIT(24)) |
+	       (frame->frame_num & GENMASK(17, 0));
+}
+
 static void tegra_vde_setup_iram_tables(struct tegra_vde *vde,
 					struct tegra_video_frame *dpb_frames,
 					unsigned int ref_frames_nb,
-					unsigned int with_earlier_poc_nb)
+					unsigned int with_earlier_poc_nb,
+					const u8 *b1_slots)
 {
 	struct tegra_video_frame *frame;
 	int with_later_poc_nb;
@@ -215,6 +251,8 @@ static void tegra_vde_setup_iram_tables(struct tegra_vde *vde,
 			value |= !(frame->flags & FLAG_B_FRAME) << 25;
 			value |= 1 << 24;
 			value |= frame->frame_num;
+			if (b1_slots)
+				value = tegra_vde_h264_frame_ref(frame, i + 1);
 		} else {
 			aux_addr = 0x6ADEAD00;
 			value = 0x3f;
@@ -228,6 +266,17 @@ static void tegra_vde_setup_iram_tables(struct tegra_vde *vde,
 
 	if (!(dpb_frames[0].flags & FLAG_B_FRAME))
 		return;
+
+	if (b1_slots) {
+		for (i = 0; i < ref_frames_nb; i++) {
+			unsigned int slot = b1_slots[i];
+
+			frame = &dpb_frames[slot];
+			tegra_vde_setup_iram_entry(vde, 2, i, tegra_vde_h264_frame_ref(frame, slot),
+						   frame->aux_addr);
+		}
+		return;
+	}
 
 	if (with_earlier_poc_nb >= ref_frames_nb)
 		return;
@@ -261,6 +310,38 @@ static void tegra_vde_setup_iram_tables(struct tegra_vde *vde,
 
 		tegra_vde_setup_iram_entry(vde, 2, i, value, aux_addr);
 	}
+}
+
+static int tegra_vde_setup_scaling(struct tegra_vde *vde,
+				   const struct v4l2_ctrl_h264_scaling_matrix *matrix)
+{
+	struct tegra_vde_bo *bo = vde->scaling_bo;
+	u8 lists[256];
+	int err;
+
+	memset(lists, 16, sizeof(lists));
+	memset(lists + 48, 0, 16);
+	memset(lists + 112, 0, 16);
+	if (matrix) {
+		memcpy(lists, matrix->scaling_list_4x4, 48);
+		memcpy(lists + 64, matrix->scaling_list_4x4 + 3, 48);
+		memcpy(lists + 128, matrix->scaling_list_8x8, 128);
+	}
+
+	dma_sync_sgtable_for_cpu(vde->dev, &bo->sgt, DMA_TO_DEVICE);
+	if (sg_copy_from_buffer(bo->sgt.sgl, bo->sgt.orig_nents,
+				lists, sizeof(lists)) != sizeof(lists)) {
+		dma_sync_sgtable_for_device(vde->dev, &bo->sgt, DMA_TO_DEVICE);
+		return -EFAULT;
+	}
+	dma_sync_sgtable_for_device(vde->dev, &bo->sgt, DMA_TO_DEVICE);
+
+	err = tegra_vde_push_to_bsev_icmdqueue(vde, 0x880408b4, false);
+	if (!err)
+		err = tegra_vde_push_to_bsev_icmdqueue(vde, bo->dma_addr | 3, true);
+	if (!err)
+		err = tegra_vde_push_to_bsev_icmdqueue(vde, 0x5680e2d0, false);
+	return err;
 }
 
 static int tegra_vde_setup_hw_context(struct tegra_vde *vde,
@@ -308,7 +389,8 @@ static int tegra_vde_setup_hw_context(struct tegra_vde *vde,
 
 	tegra_vde_setup_iram_tables(vde, dpb_frames,
 				    ctx->dpb_frames_nb - 1,
-				    ctx->dpb_ref_frames_with_earlier_poc_nb);
+				    ctx->dpb_ref_frames_with_earlier_poc_nb,
+				    ctx->native_h264 ? ctx->b1_slots : NULL);
 
 	/*
 	 * The IRAM mapping is write-combine, ensure that CPU buffers have
@@ -323,8 +405,13 @@ static int tegra_vde_setup_hw_context(struct tegra_vde *vde,
 	vde->bitstream_data_addr = bitstream_data_addr;
 
 	value = ctx->pic_width_in_mbs << 11 | ctx->pic_height_in_mbs << 3;
+	if (ctx->native_h264)
+		value |= ctx->transform_8x8 ? BIT(26) : BIT(25);
 
 	tegra_vde_writel(vde, value, vde->bsev, 0x88);
+	if (ctx->native_h264)
+		tegra_vde_writel(vde, BIT(2) | ctx->cabac | (ctx->transform_8x8 ? BIT(3) : 0),
+				 vde->bsev, 0xa4);
 
 	err = tegra_vde_wait_bsev(vde, false);
 	if (err)
@@ -355,6 +442,12 @@ static int tegra_vde_setup_hw_context(struct tegra_vde *vde,
 	if (err)
 		return err;
 
+	if (ctx->transform_8x8 || ctx->scaling) {
+		err = tegra_vde_setup_scaling(vde, ctx->scaling);
+		if (err)
+			return err;
+	}
+
 	value = 0x00800005;
 	value |= ctx->pic_width_in_mbs << 11;
 	value |= ctx->pic_height_in_mbs << 3;
@@ -366,6 +459,11 @@ static int tegra_vde_setup_hw_context(struct tegra_vde *vde,
 	value |= ctx->log2_max_pic_order_cnt_lsb << 7;
 	value |= ctx->pic_order_cnt_type << 5;
 	value |= ctx->log2_max_frame_num;
+	if (ctx->native_h264) {
+		value |= BIT(23);
+		if (ctx->transform_8x8)
+			value = (value & ~BIT(17)) | BIT(18);
+	}
 
 	tegra_vde_writel(vde, value, vde->sxe, 0x40);
 
@@ -379,6 +477,13 @@ static int tegra_vde_setup_hw_context(struct tegra_vde *vde,
 	value |= ctx->num_ref_idx_l0_active_minus1 << 5;
 	value |= ctx->num_ref_idx_l1_active_minus1 << 10;
 	value |= !!ctx->constrained_intra_pred_flag << 15;
+	if (ctx->native_h264) {
+		value |= ctx->weighted_pred << 17;
+		value |= ctx->weighted_bipred_idc << 18;
+		value |= (ctx->cabac << 20) | (ctx->second_chroma_qp_index_offset << 22);
+	}
+	if (ctx->transform_8x8)
+		value |= BIT(21);
 
 	tegra_vde_writel(vde, value, vde->sxe, 0x48);
 
@@ -400,6 +505,8 @@ static int tegra_vde_setup_hw_context(struct tegra_vde *vde,
 	value = 0x10000005;
 	value |= ctx->pic_width_in_mbs << 11;
 	value |= ctx->pic_height_in_mbs << 3;
+	if (ctx->native_h264)
+		value |= ctx->transform_8x8 ? BIT(22) : BIT(21);
 
 	tegra_vde_writel(vde, value, vde->mbe, 0x80);
 
@@ -407,6 +514,11 @@ static int tegra_vde_setup_hw_context(struct tegra_vde *vde,
 	value |= ctx->level_idc << 4;
 	value |= !ctx->baseline_profile << 1;
 	value |= !!ctx->direct_8x8_inference_flag;
+	if (ctx->native_h264) {
+		value |= ctx->weighted_pred << 15;
+		value |= ctx->weighted_bipred_idc << 13;
+		value |= ctx->constrained_intra_pred_flag << 2;
+	}
 
 	tegra_vde_writel(vde, value, vde->mbe, 0x80);
 
@@ -416,12 +528,15 @@ static int tegra_vde_setup_hw_context(struct tegra_vde *vde,
 
 	value = 0x20000000;
 	value |= ctx->chroma_qp_index_offset << 8;
+	if (ctx->native_h264)
+		value |= ctx->second_chroma_qp_index_offset << 22;
 
 	tegra_vde_writel(vde, value, vde->mbe, 0x80);
 
 	err = tegra_vde_setup_mbe_frame_idx(vde,
 					    ctx->dpb_frames_nb - 1,
-					    ctx->pic_order_cnt_type == 0);
+					    ctx->pic_order_cnt_type == 0,
+					    ctx->native_h264);
 	if (err) {
 		dev_err(dev, "MBE frames setup failed %d\n", err);
 		return err;
@@ -438,6 +553,8 @@ static int tegra_vde_setup_hw_context(struct tegra_vde *vde,
 
 	if (!ctx->baseline_profile)
 		value |= !!(dpb_frames[0].flags & FLAG_REFERENCE) << 1;
+	if (ctx->native_h264)
+		value |= ctx->transform_8x8 ? BIT(3) : BIT(2);
 
 	tegra_vde_writel(vde, value, vde->mbe, 0x80);
 
@@ -451,11 +568,11 @@ static int tegra_vde_setup_hw_context(struct tegra_vde *vde,
 }
 
 static void tegra_vde_decode_frame(struct tegra_vde *vde,
-				   unsigned int macroblocks_nb)
+				   unsigned int macroblocks_nb, bool native_h264)
 {
 	reinit_completion(&vde->decode_completion);
 
-	tegra_vde_writel(vde, 0x00000001, vde->bsev, 0x8C);
+	tegra_vde_writel(vde, native_h264 ? 0x80000001 : 0x00000001, vde->bsev, 0x8C);
 	tegra_vde_writel(vde, 0x20000000 | (macroblocks_nb - 1),
 			 vde->sxe, 0x00);
 }
@@ -539,7 +656,7 @@ static int tegra_vde_decode_begin(struct tegra_vde *vde,
 	unsigned int macroblocks_nb;
 	int err;
 
-	err = mutex_lock_interruptible(&vde->lock);
+	err = down_interruptible(&vde->lock);
 	if (err)
 		return err;
 
@@ -580,7 +697,7 @@ static int tegra_vde_decode_begin(struct tegra_vde *vde,
 	if (err)
 		goto put_runtime_pm;
 
-	tegra_vde_decode_frame(vde, macroblocks_nb);
+	tegra_vde_decode_frame(vde, macroblocks_nb, ctx->native_h264);
 
 	return 0;
 
@@ -588,7 +705,7 @@ put_runtime_pm:
 	pm_runtime_put_autosuspend(dev);
 
 unlock:
-	mutex_unlock(&vde->lock);
+	up(&vde->lock);
 
 	return err;
 }
@@ -613,7 +730,7 @@ static void tegra_vde_decode_abort(struct tegra_vde *vde)
 
 	pm_runtime_put_autosuspend(dev);
 
-	mutex_unlock(&vde->lock);
+	up(&vde->lock);
 }
 
 static int tegra_vde_decode_end(struct tegra_vde *vde)
@@ -635,6 +752,12 @@ static int tegra_vde_decode_end(struct tegra_vde *vde)
 
 		dev_err(dev, "Decoding failed: read 0x%X bytes, %u macroblocks parsed\n",
 			read_bytes, macroblocks_nb);
+		dev_dbg(dev, "decode status sxe=%#x/%#x bse=%#x/%#x mbe=%#x\n",
+			tegra_vde_readl(vde, vde->sxe, 0xc0),
+			tegra_vde_readl(vde, vde->sxe, 0xcc),
+			tegra_vde_readl(vde, vde->bsev, INTR_STATUS),
+			tegra_vde_readl(vde, vde->bsev, 0x14),
+			tegra_vde_readl(vde, vde->mbe, 0x8c));
 
 		ret = -EIO;
 	} else {
@@ -726,11 +849,17 @@ static int tegra_vde_h264_setup_frame(struct tegra_ctx *ctx,
 
 	if (id == 0) {
 		frame_num = h->decode_params->frame_num;
+		vde->frames[id].top_poc = h->decode_params->top_field_order_cnt;
+		vde->frames[id].bottom_poc = h->decode_params->bottom_field_order_cnt;
 
 		if (h->decode_params->nal_ref_idc)
 			flags |= FLAG_REFERENCE;
 	} else {
 		frame_num = b->refs[ref_id].frame_num;
+		vde->frames[id].top_poc = b->refs[ref_id].top_field_order_cnt;
+		vde->frames[id].bottom_poc = b->refs[ref_id].bottom_field_order_cnt;
+		if (b->refs[ref_id].longterm)
+			flags |= FLAG_LONG_TERM;
 	}
 
 	if (tb->b_frame)
@@ -760,6 +889,7 @@ static int tegra_vde_h264_setup_frames(struct tegra_ctx *ctx,
 	struct v4l2_h264_reference *dpb_id;
 	struct h264_reflists reflists;
 	struct vb2_buffer *ref;
+	u8 slot_for_dpb[V4L2_H264_NUM_DPB_ENTRIES] = {};
 	unsigned int i;
 	int err;
 
@@ -806,6 +936,7 @@ static int tegra_vde_h264_setup_frames(struct tegra_ctx *ctx,
 		int dpb_idx = dpb_id[i].index;
 
 		ref = get_ref_buf(ctx, dst, dpb_idx);
+		slot_for_dpb[dpb_idx] = h264->dpb_frames_nb;
 
 		err = tegra_vde_h264_setup_frame(ctx, h264, &b, ref, dpb_idx,
 						 h264->dpb_frames_nb++);
@@ -814,6 +945,11 @@ static int tegra_vde_h264_setup_frames(struct tegra_ctx *ctx,
 
 		if (b.refs[dpb_idx].top_field_order_cnt < b.cur_pic_order_count)
 			h264->dpb_ref_frames_with_earlier_poc_nb++;
+	}
+
+	if (h->decode_params->flags & V4L2_H264_DECODE_PARAM_FLAG_BFRAME) {
+		for (i = 0; i < b.num_valid; i++)
+			h264->b1_slots[i] = slot_for_dpb[reflists.b1[i].index];
 	}
 
 	return 0;
@@ -870,8 +1006,24 @@ static int tegra_vde_h264_setup_context(struct tegra_ctx *ctx,
 	tegra_vde_prepare_control_data(ctx, V4L2_CID_STATELESS_H264_SPS);
 	tegra_vde_prepare_control_data(ctx, V4L2_CID_STATELESS_H264_PPS);
 
-	/* CABAC unsupported by hardware, requires software preprocessing */
-	if (h->pps->flags & V4L2_H264_PPS_FLAG_ENTROPY_CODING_MODE)
+	h264->cabac = h->pps->flags & V4L2_H264_PPS_FLAG_ENTROPY_CODING_MODE;
+	h264->transform_8x8 = h->pps->flags & V4L2_H264_PPS_FLAG_TRANSFORM_8X8_MODE;
+	h264->native_h264 = vde->soc->supports_cabac &&
+		(h->sps->profile_idc != 66 || h264->cabac || h264->transform_8x8);
+
+	if ((h264->cabac || h264->transform_8x8) && !vde->soc->supports_cabac)
+		return -EOPNOTSUPP;
+
+	if (vde->soc->supports_cabac &&
+	    (h->pps->flags & V4L2_H264_PPS_FLAG_SCALING_MATRIX_PRESENT)) {
+		tegra_vde_prepare_control_data(ctx, V4L2_CID_STATELESS_H264_SCALING_MATRIX);
+		h264->scaling = h->scaling;
+	}
+
+	if (h264->native_h264 &&
+	    (h->sps->chroma_format_idc != 1 || h->sps->bit_depth_luma_minus8 ||
+	     h->sps->bit_depth_chroma_minus8 ||
+	     !(h->sps->flags & V4L2_H264_SPS_FLAG_FRAME_MBS_ONLY)))
 		return -EOPNOTSUPP;
 
 	if (h->decode_params->flags & V4L2_H264_DECODE_PARAM_FLAG_FIELD_PIC)
@@ -902,6 +1054,9 @@ static int tegra_vde_h264_setup_context(struct tegra_ctx *ctx,
 	h264->num_ref_idx_l0_active_minus1	= h->pps->num_ref_idx_l0_default_active_minus1;
 	h264->num_ref_idx_l1_active_minus1	= h->pps->num_ref_idx_l1_default_active_minus1;
 	h264->chroma_qp_index_offset		= h->pps->chroma_qp_index_offset & 0x1f;
+	h264->second_chroma_qp_index_offset	= h->pps->second_chroma_qp_index_offset & 0x1f;
+	h264->weighted_pred			= !!(h->pps->flags & V4L2_H264_PPS_FLAG_WEIGHTED_PRED);
+	h264->weighted_bipred_idc		= h->pps->weighted_bipred_idc;
 	h264->pic_init_qp			= h->pps->pic_init_qp_minus26 + 26;
 
 	err = tegra_vde_h264_setup_frames(ctx, h264);

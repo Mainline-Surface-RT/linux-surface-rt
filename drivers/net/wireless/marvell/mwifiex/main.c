@@ -37,6 +37,21 @@ bool aggr_ctrl;
 module_param(aggr_ctrl, bool, 0000);
 MODULE_PARM_DESC(aggr_ctrl, "usb tx aggregation enable:1, disable:0");
 
+/* Diagnostic policy for the Surface RT's SD8797 firmware timeouts.  This
+ * tests the sleep paths; it does not implement the missing board reset.
+ * The stock behaviour can be restored with mwifiex.surface_rt_no_ps=0.
+ */
+static bool surface_rt_no_ps = true;
+module_param(surface_rt_no_ps, bool, 0444);
+MODULE_PARM_DESC(surface_rt_no_ps,
+		 "Surface RT diagnostic: disable IEEE PS and auto deep sleep");
+
+bool mwifiex_surface_rt_no_ps(struct mwifiex_adapter *adapter)
+{
+	return surface_rt_no_ps && adapter->iface_type == MWIFIEX_SDIO &&
+	       of_machine_is_compatible("microsoft,surface-rt");
+}
+
 const u16 mwifiex_1d_to_wmm_queue[8] = { 1, 0, 0, 1, 2, 2, 3, 3 };
 
 /*

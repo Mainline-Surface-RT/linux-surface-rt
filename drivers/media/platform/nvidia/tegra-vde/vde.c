@@ -326,7 +326,7 @@ static int tegra_vde_probe(struct platform_device *pdev)
 
 	INIT_LIST_HEAD(&vde->map_list);
 	mutex_init(&vde->map_lock);
-	mutex_init(&vde->lock);
+	sema_init(&vde->lock, 1);
 	init_completion(&vde->decode_completion);
 
 	err = tegra_vde_iommu_init(vde);
@@ -356,14 +356,23 @@ static int tegra_vde_probe(struct platform_device *pdev)
 		goto err_pm_runtime;
 	}
 
+	if (vde->soc->supports_cabac) {
+		err = tegra_vde_alloc_bo(vde, &vde->scaling_bo, DMA_TO_DEVICE, 4096);
+		if (err)
+			goto err_free_secure_bo;
+	}
+
 	err = tegra_vde_v4l2_init(vde);
 	if (err) {
 		dev_err(dev, "Failed to initialize V4L2: %d\n", err);
-		goto err_free_secure_bo;
+		goto err_free_scaling_bo;
 	}
 
 	return 0;
 
+err_free_scaling_bo:
+	if (vde->scaling_bo)
+		tegra_vde_free_bo(vde->scaling_bo);
 err_free_secure_bo:
 	tegra_vde_free_bo(vde->secure_bo);
 err_pm_runtime:
@@ -385,6 +394,8 @@ static void tegra_vde_remove(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 
 	tegra_vde_v4l2_deinit(vde);
+	if (vde->scaling_bo)
+		tegra_vde_free_bo(vde->scaling_bo);
 	tegra_vde_free_bo(vde->secure_bo);
 
 	/*
@@ -424,11 +435,13 @@ static __maybe_unused int tegra_vde_pm_suspend(struct device *dev)
 	struct tegra_vde *vde = dev_get_drvdata(dev);
 	int err;
 
-	mutex_lock(&vde->lock);
+	down(&vde->lock);
 
 	err = pm_runtime_force_suspend(dev);
-	if (err < 0)
+	if (err < 0) {
+		up(&vde->lock);
 		return err;
+	}
 
 	return 0;
 }
@@ -442,7 +455,7 @@ static __maybe_unused int tegra_vde_pm_resume(struct device *dev)
 	if (err < 0)
 		return err;
 
-	mutex_unlock(&vde->lock);
+	up(&vde->lock);
 
 	return 0;
 }
@@ -513,6 +526,7 @@ static const struct tegra_vde_soc tegra114_vde_soc = {
 };
 
 static const struct tegra_vde_soc tegra30_vde_soc = {
+	.supports_cabac = true,
 	.supports_ref_pic_marking = false,
 	.coded_fmts = tegra20_coded_fmts,
 	.num_coded_fmts = ARRAY_SIZE(tegra20_coded_fmts),

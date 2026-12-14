@@ -1,0 +1,174 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include <dt-bindings/media/video-interfaces.h>
+
+/ {
+	reserved-memory {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+
+		camera_dma: camera-dma-pool {
+			compatible = "shared-dma-pool";
+			size = <0x01000000>;
+			alignment = <0x00200000>;
+			alloc-ranges = <0x80000000 0x40000000>;
+			no-map;
+		};
+	};
+
+	camera_io: regulator-cam-1v8 {
+		compatible = "regulator-fixed";
+		regulator-name = "vdd_1v8_cam";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+		gpio = <&gpio TEGRA_GPIO(BB, 4) GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		vin-supply = <&vdd_1v8_vio>;
+	};
+
+	camera-i2c-mux {
+		compatible = "i2c-mux-gpio";
+		#address-cells = <1>;
+		#size-cells = <0>;
+		i2c-parent = <&camera_i2c>;
+		/* The unselected OV9726 is held in power-down. */
+		mux-gpios = <&gpio TEGRA_GPIO(S, 1) GPIO_ACTIVE_HIGH>,
+			    <&gpio TEGRA_GPIO(R, 4) GPIO_ACTIVE_HIGH>;
+		settle-time-us = <2000>;
+
+		i2c@1 {
+			reg = <1>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			camera@10 {
+				compatible = "ovti,ov9726";
+				reg = <0x10>;
+				orientation = <1>;
+				rotation = <180>;
+				clocks = <&tegra_car TEGRA30_CLK_CSUS>;
+				assigned-clocks = <&tegra_car TEGRA30_CLK_VI_SENSOR>;
+				assigned-clock-rates = <24000000>;
+				reset-gpios = <&gpio TEGRA_GPIO(BB, 7) GPIO_ACTIVE_LOW>;
+				dovdd-supply = <&camera_io>;
+				avdd-supply = <&vdd_cam2_ldo>;
+
+				port {
+					rear_out: endpoint {
+						bus-type = <MEDIA_BUS_TYPE_CSI2_DPHY>;
+						data-lanes = <1>;
+						link-frequencies = /bits/ 64 <210000000>;
+						remote-endpoint = <&csi_rear_in>;
+					};
+				};
+			};
+		};
+
+		i2c@2 {
+			reg = <2>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			camera@10 {
+				compatible = "ovti,ov9726";
+				reg = <0x10>;
+				orientation = <0>;
+				rotation = <0>;
+				clocks = <&tegra_car TEGRA30_CLK_CSUS>;
+				assigned-clocks = <&tegra_car TEGRA30_CLK_VI_SENSOR>;
+				assigned-clock-rates = <24000000>;
+				reset-gpios = <&gpio TEGRA_GPIO(BB, 0) GPIO_ACTIVE_LOW>;
+				dovdd-supply = <&camera_io>;
+				avdd-supply = <&vdd_cam1_ldo>;
+
+				port {
+					front_out: endpoint {
+						bus-type = <MEDIA_BUS_TYPE_CSI2_DPHY>;
+						data-lanes = <1>;
+						link-frequencies = /bits/ 64 <210000000>;
+						remote-endpoint = <&csi_front_in>;
+					};
+				};
+			};
+		};
+	};
+};
+
+camera_i2c: &{/i2c@7000c500} {
+};
+
+&{/host1x@50000000/vi@54080000} {
+	memory-region = <&camera_dma>;
+	status = "okay";
+
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@0 {
+			reg = <0>;
+			vi_front: endpoint {
+				remote-endpoint = <&csi_front_out>;
+			};
+		};
+
+		port@1 {
+			reg = <1>;
+			vi_rear: endpoint {
+				remote-endpoint = <&csi_rear_out>;
+			};
+		};
+	};
+};
+
+&csi {
+	status = "okay";
+	avdd-dsi-csi-supply = <&vdd_dsi_csi>;
+	#address-cells = <1>;
+	#size-cells = <0>;
+
+	channel@0 {
+		reg = <0>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@0 {
+			reg = <0>;
+			csi_front_in: endpoint {
+				bus-type = <MEDIA_BUS_TYPE_CSI2_DPHY>;
+				data-lanes = <1>;
+				remote-endpoint = <&front_out>;
+			};
+		};
+
+		port@1 {
+			reg = <1>;
+			csi_front_out: endpoint {
+				remote-endpoint = <&vi_front>;
+			};
+		};
+	};
+
+	channel@1 {
+		reg = <1>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@0 {
+			reg = <0>;
+			csi_rear_in: endpoint {
+				bus-type = <MEDIA_BUS_TYPE_CSI2_DPHY>;
+				data-lanes = <1>;
+				remote-endpoint = <&rear_out>;
+			};
+		};
+
+		port@1 {
+			reg = <1>;
+			csi_rear_out: endpoint {
+				remote-endpoint = <&vi_rear>;
+			};
+		};
+	};
+};

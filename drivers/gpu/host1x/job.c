@@ -43,8 +43,9 @@ struct host1x_job *host1x_job_alloc(struct host1x_channel *ch,
 		(u64)num_relocs * sizeof(struct host1x_reloc) +
 		(u64)num_unpins * sizeof(struct host1x_job_unpin_data) +
 		(u64)num_cmdbufs * sizeof(struct host1x_job_cmd) +
-		(u64)num_unpins * sizeof(dma_addr_t) +
-		(u64)num_unpins * sizeof(u32 *);
+		(u64)num_unpins * sizeof(dma_addr_t);
+	if (!enable_firewall)
+		total += (u64)num_cmdbufs * sizeof(dma_addr_t);
 	if (total > ULONG_MAX)
 		return NULL;
 
@@ -66,9 +67,13 @@ struct host1x_job *host1x_job_alloc(struct host1x_channel *ch,
 	job->cmds = num_cmdbufs ? mem : NULL;
 	mem += num_cmdbufs * sizeof(struct host1x_job_cmd);
 	job->addr_phys = num_unpins ? mem : NULL;
+	mem += num_unpins * sizeof(dma_addr_t);
 
 	job->reloc_addr_phys = job->addr_phys;
-	job->gather_addr_phys = &job->addr_phys[num_relocs];
+	/* Gather bases are indexed by command, including wait slots, while
+	 * the unpin addresses are indexed densely by successful mapping.
+	 */
+	job->gather_addr_phys = !enable_firewall && num_cmdbufs ? mem : NULL;
 
 	return job;
 }
@@ -141,8 +146,11 @@ EXPORT_SYMBOL(host1x_job_add_wait);
 static unsigned int pin_job(struct host1x *host, struct host1x_job *job)
 {
 	unsigned long mask = HOST1X_RELOC_READ | HOST1X_RELOC_WRITE;
+	struct host1x_bo *last_gather_bo = NULL;
+	dma_addr_t last_gather_base = 0;
 	struct host1x_client *client = job->client;
 	struct device *dev = client->dev;
+	struct host1x_bo_mapping *gather_map;
 	struct host1x_job_gather *g;
 	unsigned int i;
 	int err;
@@ -210,7 +218,6 @@ static unsigned int pin_job(struct host1x *host, struct host1x_job *job)
 		return 0;
 
 	for (i = 0; i < job->num_cmds; i++) {
-		struct host1x_bo_mapping *map;
 		size_t gather_size = 0;
 		struct scatterlist *sg;
 		unsigned long shift;
@@ -222,20 +229,31 @@ static unsigned int pin_job(struct host1x *host, struct host1x_job *job)
 
 		g = &job->cmds[i].gather;
 
+		/* Wait commands can split a single command buffer into several
+		 * gathers. The DMA mapping covers the whole buffer and the
+		 * original gather offsets select the individual ranges.
+		 */
+		if (last_gather_bo && last_gather_bo == g->bo) {
+			job->gather_addr_phys[i] = last_gather_base;
+			continue;
+		}
+
 		g->bo = host1x_bo_get(g->bo);
 		if (!g->bo) {
 			err = -EINVAL;
 			goto unpin;
 		}
 
-		map = host1x_bo_pin(host->dev, g->bo, DMA_TO_DEVICE, NULL);
-		if (IS_ERR(map)) {
-			err = PTR_ERR(map);
-			goto unpin;
+		gather_map = host1x_bo_pin(host->dev, g->bo, DMA_TO_DEVICE, NULL);
+		if (IS_ERR(gather_map)) {
+			err = PTR_ERR(gather_map);
+			goto put_gather;
 		}
 
 		if (host->domain) {
-			for_each_sgtable_sg(map->sgt, sg, j)
+			ssize_t mapped;
+
+			for_each_sgtable_sg(gather_map->sgt, sg, j)
 				gather_size += sg->length;
 
 			gather_size = iova_align(&host->iova, gather_size);
@@ -245,31 +263,36 @@ static unsigned int pin_job(struct host1x *host, struct host1x_job *job)
 					   host->iova_end >> shift, true);
 			if (!alloc) {
 				err = -ENOMEM;
-				goto put;
+				goto unpin_gather;
 			}
 
-			err = iommu_map_sgtable(host->domain, iova_dma_addr(&host->iova, alloc),
-						map->sgt, IOMMU_READ);
-			if (err == 0) {
+			mapped = iommu_map_sgtable(host->domain,
+						  iova_dma_addr(&host->iova, alloc),
+						  gather_map->sgt, IOMMU_READ);
+			if (mapped <= 0) {
 				__free_iova(&host->iova, alloc);
-				err = -EINVAL;
-				goto put;
+				err = mapped ?: -EINVAL;
+				goto unpin_gather;
 			}
 
-			map->phys = iova_dma_addr(&host->iova, alloc);
-			map->size = gather_size;
+			gather_map->phys = iova_dma_addr(&host->iova, alloc);
+			gather_map->size = gather_size;
 		}
 
-		job->addr_phys[job->num_unpins] = map->phys;
-		job->unpins[job->num_unpins].map = map;
+		job->addr_phys[job->num_unpins] = gather_map->phys;
+		job->unpins[job->num_unpins].map = gather_map;
 		job->num_unpins++;
 
-		job->gather_addr_phys[i] = map->phys;
+		job->gather_addr_phys[i] = gather_map->phys;
+		last_gather_bo = g->bo;
+		last_gather_base = gather_map->phys;
 	}
 
 	return 0;
 
-put:
+unpin_gather:
+	host1x_bo_unpin(gather_map);
+put_gather:
 	host1x_bo_put(g->bo);
 unpin:
 	host1x_job_unpin(job);

@@ -64,6 +64,12 @@ properties:
       Default register value for R48 (Additional Control 4).
       If absent, the default should be the register default.
 
+  wlf,dmic-startup-delay-ms:
+    description:
+      Time for the digital microphones and capture filters to settle once the
+      capture converters are powered, before starting PCM capture.
+    default: 0
+
   gpio-cfg:
     $ref: /schemas/types.yaml#/definitions/uint32-array
     minItems: 6

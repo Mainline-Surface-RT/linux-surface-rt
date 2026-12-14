@@ -12,15 +12,36 @@
  * Copyright (C) 2019 Boris Brezillon <boris.brezillon@collabora.com>
  */
 
+#include <linux/dma-mapping.h>
 #include <linux/err.h>
 #include <linux/slab.h>
 
 #include "vde.h"
 
+static int tegra_try_h264_pps(struct v4l2_ctrl *ctrl)
+{
+	const struct v4l2_ctrl_h264_pps *pps = ctrl->p_new.p_h264_pps;
+	struct tegra_ctx *ctx = container_of(ctrl->handler, struct tegra_ctx, hdl);
+
+	if ((pps->flags & V4L2_H264_PPS_FLAG_ENTROPY_CODING_MODE) &&
+	    !ctx->vde->soc->supports_cabac)
+		return -EINVAL;
+
+	return 0;
+}
+
+static const struct v4l2_ctrl_ops tegra_h264_pps_ops = {
+	.try_ctrl = tegra_try_h264_pps,
+};
+
 static const struct v4l2_ctrl_config ctrl_cfgs[] = {
 	{	.id = V4L2_CID_STATELESS_H264_DECODE_PARAMS,	},
 	{	.id = V4L2_CID_STATELESS_H264_SPS,		},
-	{	.id = V4L2_CID_STATELESS_H264_PPS,		},
+	{	.id = V4L2_CID_STATELESS_H264_SCALING_MATRIX,	},
+	{
+		.id = V4L2_CID_STATELESS_H264_PPS,
+		.ops = &tegra_h264_pps_ops,
+	},
 	{
 		.id = V4L2_CID_STATELESS_H264_DECODE_MODE,
 		.min = V4L2_STATELESS_H264_DECODE_MODE_FRAME_BASED,
@@ -36,8 +57,9 @@ static const struct v4l2_ctrl_config ctrl_cfgs[] = {
 	{
 		.id = V4L2_CID_MPEG_VIDEO_H264_PROFILE,
 		.min = V4L2_MPEG_VIDEO_H264_PROFILE_BASELINE,
-		.max = V4L2_MPEG_VIDEO_H264_PROFILE_MAIN,
+		.max = V4L2_MPEG_VIDEO_H264_PROFILE_HIGH,
 		.def = V4L2_MPEG_VIDEO_H264_PROFILE_MAIN,
+		.menu_skip_mask = BIT_ULL(V4L2_MPEG_VIDEO_H264_PROFILE_EXTENDED),
 	},
 	{
 		.id = V4L2_CID_MPEG_VIDEO_H264_LEVEL,
@@ -63,6 +85,9 @@ static void tegra_set_control_data(struct tegra_ctx *ctx, void *data, u32 id)
 	case V4L2_CID_STATELESS_H264_PPS:
 		ctx->h264.pps = data;
 		break;
+	case V4L2_CID_STATELESS_H264_SCALING_MATRIX:
+		ctx->h264.scaling = data;
+		break;
 	}
 }
 
@@ -79,6 +104,37 @@ void tegra_vde_prepare_control_data(struct tegra_ctx *ctx, u32 id)
 
 	tegra_set_control_data(ctx, NULL, id);
 }
+
+/*
+ * videobuf2 holds the buffer references. CAPTURE DMA addresses come from
+ * the decoder's attachment cache in tegra_buf_init(), so mapping the
+ * same plane a second time in videobuf2 is unnecessary.
+ */
+static void *tegra_capture_attach(struct vb2_buffer *vb, struct device *dev,
+				 struct dma_buf *dbuf, unsigned long size)
+{
+	return size <= dbuf->size ? dbuf : ERR_PTR(-EFAULT);
+}
+
+static void tegra_capture_detach(void *priv)
+{
+}
+
+static int tegra_capture_map(void *priv)
+{
+	return 0;
+}
+
+static void tegra_capture_unmap(void *priv)
+{
+}
+
+static const struct vb2_mem_ops tegra_capture_dmabuf_memops = {
+	.attach_dmabuf = tegra_capture_attach,
+	.detach_dmabuf = tegra_capture_detach,
+	.map_dmabuf = tegra_capture_map,
+	.unmap_dmabuf = tegra_capture_unmap,
+};
 
 static int tegra_queue_setup(struct vb2_queue *vq,
 			     unsigned int *nbufs,
@@ -110,6 +166,10 @@ static int tegra_queue_setup(struct vb2_queue *vq,
 			sizes[i] = f->fmt.pix_mp.plane_fmt[i].sizeimage;
 	}
 
+	if (V4L2_TYPE_IS_CAPTURE(vq->type))
+		vq->mem_ops = vq->memory == VB2_MEMORY_DMABUF ?
+			      &ctx->capture_dmabuf_mem_ops : ctx->capture_mem_ops;
+
 	return 0;
 }
 
@@ -121,15 +181,30 @@ static int tegra_buf_out_validate(struct vb2_buffer *vb)
 	return 0;
 }
 
+static bool tegra_recycle_capture(struct vb2_queue *vq)
+{
+	return V4L2_TYPE_IS_CAPTURE(vq->type) &&
+	       vq->memory == VB2_MEMORY_DMABUF && vb2_is_streaming(vq);
+}
+
+static void tegra_free_spare_aux(struct tegra_ctx *ctx)
+{
+	struct tegra_vde_bo *bo = xchg(&ctx->spare_aux, NULL);
+
+	if (bo)
+		tegra_vde_free_bo(bo);
+}
+
 static void __tegra_buf_cleanup(struct vb2_buffer *vb, unsigned int i)
 {
 	struct vb2_queue *vq = vb->vb2_queue;
 	struct tegra_ctx *ctx = vb2_get_drv_priv(vq);
 	struct tegra_m2m_buffer *tb = vb_to_tegra_buf(vb);
+	bool recycle = tegra_recycle_capture(vq);
 
 	while (i--) {
 		if (tb->a[i]) {
-			tegra_vde_dmabuf_cache_unmap(ctx->vde, tb->a[i], true);
+			tegra_vde_dmabuf_cache_unmap(ctx->vde, tb->a[i], !recycle);
 			tb->a[i] = NULL;
 		}
 
@@ -140,7 +215,12 @@ static void __tegra_buf_cleanup(struct vb2_buffer *vb, unsigned int i)
 	}
 
 	if (tb->aux) {
-		tegra_vde_free_bo(tb->aux);
+		struct tegra_vde_bo *bo = tb->aux;
+
+		if (recycle)
+			bo = xchg(&ctx->spare_aux, bo);
+		if (bo)
+			tegra_vde_free_bo(bo);
 		tb->aux = NULL;
 	}
 }
@@ -161,10 +241,21 @@ static int tegra_buf_init(struct vb2_buffer *vb)
 		 * Tegra decoder writes auxiliary data for I/P frames.
 		 * This data is needed for decoding of B frames.
 		 */
-		err = tegra_vde_alloc_bo(vde, &tb->aux, DMA_FROM_DEVICE,
-					 vb2_plane_size(vb, 1));
-		if (err)
-			return err;
+		size_t aux_size = vb2_plane_size(vb, 1);
+
+		/* Keep one spare when an imported framebuffer changes at QBUF. */
+		if (tegra_recycle_capture(vq))
+			tb->aux = xchg(&ctx->spare_aux, NULL);
+		if (tb->aux && tb->aux->size != aux_size) {
+			tegra_vde_free_bo(tb->aux);
+			tb->aux = NULL;
+		}
+		if (!tb->aux) {
+			err = tegra_vde_alloc_bo(vde, &tb->aux, DMA_FROM_DEVICE,
+						 aux_size);
+			if (err)
+				return err;
+		}
 	}
 
 	if (V4L2_TYPE_IS_OUTPUT(vq->type))
@@ -214,17 +305,40 @@ static void tegra_buf_cleanup(struct vb2_buffer *vb)
 	__tegra_buf_cleanup(vb, vb->num_planes);
 }
 
+/* Sync the coded data and padding before the decoder reads the plane. */
+static void tegra_sync_coded_data(struct vb2_buffer *vb, unsigned int plane,
+				  size_t size)
+{
+	struct sg_table *sgt = vb2_dma_sg_plane_desc(vb, plane);
+	struct device *dev = vb->vb2_queue->dev;
+	struct scatterlist *sg;
+	unsigned int i;
+
+	for_each_sgtable_dma_sg(sgt, sg, i) {
+		size_t len = min_t(size_t, sg_dma_len(sg), size);
+
+		dma_sync_single_for_device(dev, sg_dma_address(sg), len,
+					   DMA_TO_DEVICE);
+		size -= len;
+		if (!size)
+			break;
+	}
+}
+
 static int tegra_buf_prepare(struct vb2_buffer *vb)
 {
 	struct vb2_queue *vq = vb->vb2_queue;
 	struct tegra_ctx *ctx = vb2_get_drv_priv(vq);
 	struct tegra_m2m_buffer *tb = vb_to_tegra_buf(vb);
+	bool output = V4L2_TYPE_IS_OUTPUT(vq->type);
+	bool sync_coded_data = output && ctx->vde->domain &&
+			       vb->memory == VB2_MEMORY_MMAP;
 	size_t hw_align, hw_size, hw_payload, size, offset;
 	struct v4l2_pix_format_mplane *pixfmt;
 	unsigned int i;
 	void *vb_data;
 
-	if (V4L2_TYPE_IS_OUTPUT(vq->type)) {
+	if (output) {
 		hw_align = BSEV_ALIGN;
 		pixfmt = &ctx->coded_fmt.fmt.pix_mp;
 	} else {
@@ -253,7 +367,7 @@ static int tegra_buf_prepare(struct vb2_buffer *vb)
 
 		vb2_set_plane_payload(vb, i, hw_payload);
 
-		if (V4L2_TYPE_IS_OUTPUT(vq->type)) {
+		if (output) {
 			vb_data = vb2_plane_vaddr(vb, i);
 
 			/*
@@ -264,10 +378,16 @@ static int tegra_buf_prepare(struct vb2_buffer *vb)
 			if (vb_data)
 				memset(vb_data + offset + size, 0,
 				       hw_size - offset - size);
+
+			if (sync_coded_data)
+				tegra_sync_coded_data(vb, i, hw_size);
 		}
 
 		tb->dma_addr[i] = tb->dma_base[i] + offset;
 	}
+
+	if (sync_coded_data)
+		vb->skip_cache_sync_on_prepare = 1;
 
 	switch (pixfmt->pixelformat) {
 	case V4L2_PIX_FMT_YVU420M:
@@ -315,6 +435,11 @@ static void tegra_stop_streaming(struct vb2_queue *vq)
 
 		v4l2_ctrl_request_complete(vbuf->vb2_buf.req_obj.req, &ctx->hdl);
 		v4l2_m2m_buf_done(vbuf, VB2_BUF_STATE_ERROR);
+	}
+
+	if (V4L2_TYPE_IS_CAPTURE(vq->type)) {
+		tegra_free_spare_aux(ctx);
+		tegra_vde_dmabuf_cache_unmap_sync(ctx->vde);
 	}
 }
 
@@ -387,6 +512,15 @@ static int tegra_queue_init(void *priv,
 	dst_vq->io_modes = VB2_DMABUF | VB2_MMAP;
 	dst_vq->lock = &vde->v4l2_lock;
 	dst_vq->dma_attrs = dma_attrs;
+	ctx->capture_mem_ops = mem_ops;
+	ctx->capture_dmabuf_mem_ops = tegra_capture_dmabuf_memops;
+	/*
+	 * vb2 checks these callbacks before releasing the old buffers.
+	 * When it allocates MMAP buffers, queue_setup selects mem_ops.
+	 */
+	ctx->capture_dmabuf_mem_ops.alloc = mem_ops->alloc;
+	ctx->capture_dmabuf_mem_ops.put = mem_ops->put;
+	ctx->capture_dmabuf_mem_ops.mmap = mem_ops->mmap;
 	dst_vq->mem_ops = mem_ops;
 	dst_vq->ops = &tegra_qops;
 	dst_vq->drv_priv = ctx;
@@ -633,8 +767,9 @@ static int tegra_try_coded_fmt(struct file *file, void *priv,
 	struct v4l2_pix_format_mplane *pix_mp = &f->fmt.pix_mp;
 	struct tegra_ctx *ctx = file_to_tegra_ctx(file);
 	const struct tegra_vde_soc *soc = ctx->vde->soc;
-	int size = pix_mp->plane_fmt[0].sizeimage;
+	u32 size = pix_mp->plane_fmt[0].sizeimage;
 	const struct tegra_coded_fmt_desc *desc;
+	u32 min_size;
 
 	desc = tegra_find_coded_fmt_desc(ctx, pix_mp->pixelformat);
 	if (!desc) {
@@ -646,7 +781,9 @@ static int tegra_try_coded_fmt(struct file *file, void *priv,
 				       &pix_mp->height,
 				       &desc->frmsize);
 
-	pix_mp->plane_fmt[0].sizeimage = max(ALIGN(size, SXE_BUFFER), SZ_2M);
+	min_size = ALIGN(pix_mp->width * pix_mp->height * 3 / 4, SXE_BUFFER);
+	min_size = max_t(u32, min_size, SZ_256K);
+	pix_mp->plane_fmt[0].sizeimage = max_t(u32, ALIGN(size, SXE_BUFFER), min_size);
 	pix_mp->field = V4L2_FIELD_NONE;
 	pix_mp->num_planes = 1;
 
@@ -773,8 +910,14 @@ static int tegra_init_ctrls(struct tegra_ctx *ctx)
 		return err;
 
 	for (i = 0; i < ARRAY_SIZE(ctrl_cfgs); i++) {
-		ctx->ctrls[i] = v4l2_ctrl_new_custom(&ctx->hdl, &ctrl_cfgs[i],
-						     NULL);
+		struct v4l2_ctrl_config cfg = ctrl_cfgs[i];
+
+		if (cfg.id == V4L2_CID_MPEG_VIDEO_H264_PROFILE &&
+		    !ctx->vde->soc->supports_cabac) {
+			cfg.max = V4L2_MPEG_VIDEO_H264_PROFILE_MAIN;
+			cfg.menu_skip_mask = 0;
+		}
+		ctx->ctrls[i] = v4l2_ctrl_new_custom(&ctx->hdl, &cfg, NULL);
 		if (ctx->hdl.error) {
 			err = ctx->hdl.error;
 			goto free_ctrls;
@@ -857,6 +1000,7 @@ static int tegra_release(struct file *file)
 
 	v4l2_fh_del(fh, file);
 	v4l2_m2m_ctx_release(fh->m2m_ctx);
+	tegra_free_spare_aux(ctx);
 	v4l2_ctrl_handler_free(&ctx->hdl);
 	v4l2_fh_exit(fh);
 	kfree(ctx);

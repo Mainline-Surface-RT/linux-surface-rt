@@ -648,9 +648,18 @@ static int ci_usb_role_switch_set(struct usb_role_switch *sw,
 static enum ci_role ci_get_role(struct ci_hdrc *ci)
 {
 	enum ci_role role;
+	enum usb_dr_mode default_mode;
 
 	if (ci->roles[CI_ROLE_HOST] && ci->roles[CI_ROLE_GADGET]) {
-		if (ci->is_otg) {
+		default_mode = usb_get_role_switch_default_mode(ci->dev->parent);
+		if (default_mode == USB_DR_MODE_UNKNOWN)
+			default_mode = usb_get_role_switch_default_mode(ci->dev);
+
+		if (default_mode == USB_DR_MODE_HOST) {
+			role = CI_ROLE_HOST;
+		} else if (default_mode == USB_DR_MODE_PERIPHERAL) {
+			role = CI_ROLE_GADGET;
+		} else if (ci->is_otg) {
 			role = ci_otg_role(ci);
 			hw_write_otgsc(ci, OTGSC_IDIE, OTGSC_IDIE);
 		} else {

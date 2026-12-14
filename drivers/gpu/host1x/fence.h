@@ -16,6 +16,7 @@ struct host1x_syncpt_fence {
 	bool timeout;
 
 	struct delayed_work timeout_work;
+	struct work_struct release_work;
 
 	struct list_head list;
 };

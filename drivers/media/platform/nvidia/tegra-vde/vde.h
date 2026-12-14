@@ -13,6 +13,7 @@
 #include <linux/iova.h>
 #include <linux/list.h>
 #include <linux/mutex.h>
+#include <linux/semaphore.h>
 #include <linux/types.h>
 #include <linux/workqueue.h>
 
@@ -59,6 +60,8 @@ struct tegra_video_frame {
 	dma_addr_t cr_addr;
 	dma_addr_t aux_addr;
 	u32 frame_num;
+	s32 top_poc;
+	s32 bottom_poc;
 	u32 flags;
 	u32 luma_atoms_pitch;
 	u32 chroma_atoms_pitch;
@@ -75,6 +78,7 @@ struct tegra_coded_fmt_desc {
 
 struct tegra_vde_soc {
 	bool supports_ref_pic_marking;
+	bool supports_cabac;
 	const struct tegra_coded_fmt_desc *coded_fmts;
 	u32 num_coded_fmts;
 };
@@ -102,7 +106,7 @@ struct tegra_vde {
 	void __iomem *vdma;
 	void __iomem *frameid;
 	struct device *dev;
-	struct mutex lock;
+	struct semaphore lock;
 	struct mutex map_lock;
 	struct list_head map_list;
 	struct reset_control *rst;
@@ -117,6 +121,7 @@ struct tegra_vde {
 	struct iova *iova_resv_last_page;
 	const struct tegra_vde_soc *soc;
 	struct tegra_vde_bo *secure_bo;
+	struct tegra_vde_bo *scaling_bo;
 	dma_addr_t bitstream_data_addr;
 	dma_addr_t iram_lists_addr;
 	u32 *iram;
@@ -136,6 +141,7 @@ int tegra_vde_alloc_bo(struct tegra_vde *vde,
 void tegra_vde_free_bo(struct tegra_vde_bo *bo);
 
 struct tegra_ctx_h264 {
+	const struct v4l2_ctrl_h264_scaling_matrix *scaling;
 	const struct v4l2_ctrl_h264_decode_params *decode_params;
 	const struct v4l2_ctrl_h264_sps *sps;
 	const struct v4l2_ctrl_h264_pps *pps;
@@ -149,6 +155,9 @@ struct tegra_ctx {
 	struct v4l2_ctrl_handler hdl;
 	struct v4l2_format coded_fmt;
 	struct v4l2_format decoded_fmt;
+	const struct vb2_mem_ops *capture_mem_ops;
+	struct vb2_mem_ops capture_dmabuf_mem_ops;
+	struct tegra_vde_bo *spare_aux;
 	const struct tegra_coded_fmt_desc *coded_fmt_desc;
 	struct v4l2_ctrl *ctrls[];
 };

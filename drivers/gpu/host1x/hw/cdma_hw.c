@@ -25,16 +25,17 @@ static void push_buffer_init(struct push_buffer *pb)
 /*
  * Increment timedout buffer's syncpt via CPU.
  */
-static void cdma_timeout_cpu_incr(struct host1x_cdma *cdma, u32 getptr,
+static void cdma_timeout_cpu_incr(struct host1x_cdma *cdma,
+				struct host1x_syncpt *syncpt, u32 getptr,
 				u32 syncpt_incrs, u32 syncval, u32 nr_slots)
 {
 	unsigned int i;
 
 	for (i = 0; i < syncpt_incrs; i++)
-		host1x_syncpt_incr(cdma->timeout.syncpt);
+		host1x_syncpt_incr(syncpt);
 
 	/* after CPU incr, ensure shadow is up to date */
-	host1x_syncpt_load(cdma->timeout.syncpt);
+	host1x_syncpt_load(syncpt);
 }
 
 /*

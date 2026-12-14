@@ -13,16 +13,51 @@
 #include <linux/dma-buf.h>
 #include <linux/iommu.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/vmalloc.h>
 
 #include <drm/drm_drv.h>
 #include <drm/drm_dumb_buffers.h>
 #include <drm/drm_prime.h>
 
+#ifdef CONFIG_ARM
+#include <asm/dma-wc.h>
+#endif
+
 #include "drm.h"
 #include "gem.h"
 
 MODULE_IMPORT_NS("DMA_BUF");
+
+/* Prepared Surface RT allocations use WC aliases. Keep per-process probes
+ * and the legacy cache path available for comparisons and rollback.
+ */
+static bool wc_cpu_access = true;
+#ifdef CONFIG_ARM
+static bool wc_single_flush = true;
+module_param(wc_single_flush, bool, 0644);
+MODULE_PARM_DESC(wc_single_flush, "Prepare Surface RT native WC buffers in one cache pass");
+#endif
+static unsigned int cpu_sync_mode;
+static unsigned int cpu_sync_pid;
+module_param(wc_cpu_access, bool, 0644);
+module_param(cpu_sync_mode, uint, 0600);
+module_param(cpu_sync_pid, uint, 0600);
+MODULE_PARM_DESC(wc_cpu_access, "Use barriers for prepared Surface RT native WC buffers");
+MODULE_PARM_DESC(cpu_sync_mode, "CPU sync experiment: 0=legacy, 1=skip begin, 2=skip end, 3=skip both");
+MODULE_PARM_DESC(cpu_sync_pid, "Test process TGID, 0 uses the native WC policy");
+
+static bool tegra_gem_cpu_sync_probe(struct tegra_bo *bo, unsigned int flag)
+{
+	unsigned int pid = READ_ONCE(cpu_sync_pid);
+
+	if (!bo->native_wc_ready || bo->dma_buf || bo->gem.import_attach)
+		return false;
+	if (pid)
+		return task_tgid_nr(current) == pid &&
+			(READ_ONCE(cpu_sync_mode) & flag);
+	return READ_ONCE(wc_cpu_access);
+}
 
 static unsigned int sg_dma_count_chunks(struct scatterlist *sgl, unsigned int nents)
 {
@@ -69,7 +104,7 @@ static struct host1x_bo_mapping *tegra_bo_pin(struct device *dev, struct host1x_
 		return ERR_PTR(-ENOMEM);
 
 	kref_init(&map->ref);
-	map->bo = host1x_bo_get(bo);
+	map->bo = bo;
 	map->direction = direction;
 	map->dev = dev;
 
@@ -129,7 +164,13 @@ static struct host1x_bo_mapping *tegra_bo_pin(struct device *dev, struct host1x_
 			goto free;
 	}
 
-	err = dma_map_sgtable(dev, map->sgt, direction, 0);
+	/* Native BOs enter the device domain in tegra_bo_get_pages(), or
+	 * come from dma_alloc_wc(). Both mmap and vmap expose WC aliases.
+	 * Channel mappings are additional device mappings, not CPU accesses:
+	 * do not clean a CPU alias over contents another GPU engine wrote.
+	 * Imported BOs above retain their exporter's DMA-BUF handling.
+	 */
+	err = dma_map_sgtable(dev, map->sgt, direction, DMA_ATTR_SKIP_CPU_SYNC);
 	if (err)
 		goto free_sgt;
 
@@ -165,12 +206,12 @@ static void tegra_bo_unpin(struct host1x_bo_mapping *map)
 						  map->direction);
 		dma_buf_detach(map->attach->dmabuf, map->attach);
 	} else {
-		dma_unmap_sgtable(map->dev, map->sgt, map->direction, 0);
+		dma_unmap_sgtable(map->dev, map->sgt, map->direction,
+				  DMA_ATTR_SKIP_CPU_SYNC);
 		sg_free_table(map->sgt);
 		kfree(map->sgt);
 	}
 
-	host1x_bo_put(map->bo);
 	kfree(map);
 }
 
@@ -331,7 +372,7 @@ free:
 static void tegra_bo_free(struct drm_device *drm, struct tegra_bo *bo)
 {
 	if (bo->pages) {
-		dma_unmap_sgtable(drm->dev, bo->sgt, DMA_FROM_DEVICE, 0);
+		dma_unmap_sgtable(drm->dev, bo->sgt, DMA_BIDIRECTIONAL, 0);
 		drm_gem_put_pages(&bo->gem, bo->pages, true, true);
 		sg_free_table(bo->sgt);
 		kfree(bo->sgt);
@@ -342,6 +383,8 @@ static void tegra_bo_free(struct drm_device *drm, struct tegra_bo *bo)
 
 static int tegra_bo_get_pages(struct drm_device *drm, struct tegra_bo *bo)
 {
+	unsigned long attrs = 0;
+	bool surface_rt = of_machine_is_compatible("microsoft,surface-rt");
 	int err;
 
 	bo->pages = drm_gem_get_pages(&bo->gem);
@@ -356,9 +399,24 @@ static int tegra_bo_get_pages(struct drm_device *drm, struct tegra_bo *bo)
 		goto put_pages;
 	}
 
-	err = dma_map_sgtable(drm->dev, bo->sgt, DMA_FROM_DEVICE, 0);
+#ifdef CONFIG_ARM
+	if (surface_rt && READ_ONCE(wc_single_flush) &&
+	    arm_dma_prepare_wc_sg(drm->dev, bo->sgt))
+		attrs = DMA_ATTR_SKIP_CPU_SYNC;
+#endif
+
+	err = dma_map_sgtable(drm->dev, bo->sgt, DMA_BIDIRECTIONAL, attrs);
 	if (err)
 		goto free_sgt;
+
+	if (surface_rt) {
+		if (!attrs) {
+			/* Drop the cached shmem alias before exposing WC mappings. */
+			dma_sync_sgtable_for_cpu(drm->dev, bo->sgt, DMA_BIDIRECTIONAL);
+			dma_sync_sgtable_for_device(drm->dev, bo->sgt, DMA_BIDIRECTIONAL);
+		}
+		bo->native_wc_ready = true;
+	}
 
 	return 0;
 
@@ -509,17 +567,9 @@ free:
 void tegra_bo_free_object(struct drm_gem_object *gem)
 {
 	struct tegra_drm *tegra = gem->dev->dev_private;
-	struct host1x_bo_mapping *mapping, *tmp;
 	struct tegra_bo *bo = to_tegra_bo(gem);
 
-	/* remove all mappings of this buffer object from any caches */
-	list_for_each_entry_safe(mapping, tmp, &bo->base.mappings, list) {
-		if (mapping->cache)
-			host1x_bo_unpin(mapping);
-		else
-			dev_err(gem->dev->dev, "mapping %p stale for device %s\n", mapping,
-				dev_name(mapping->dev));
-	}
+	host1x_bo_clear_cached_mappings(&bo->base);
 
 	if (tegra->domain) {
 		tegra_bo_iommu_unmap(tegra, bo);
@@ -653,7 +703,7 @@ tegra_gem_prime_map_dma_buf(struct dma_buf_attachment *attach,
 			goto free;
 	}
 
-	if (dma_map_sgtable(attach->dev, sgt, dir, 0))
+	if (dma_map_sgtable(attach->dev, sgt, dir, DMA_ATTR_SKIP_CPU_SYNC))
 		goto free;
 
 	return sgt;
@@ -668,11 +718,7 @@ static void tegra_gem_prime_unmap_dma_buf(struct dma_buf_attachment *attach,
 					  struct sg_table *sgt,
 					  enum dma_data_direction dir)
 {
-	struct drm_gem_object *gem = attach->dmabuf->priv;
-	struct tegra_bo *bo = to_tegra_bo(gem);
-
-	if (bo->pages)
-		dma_unmap_sgtable(attach->dev, sgt, dir, 0);
+	dma_unmap_sgtable(attach->dev, sgt, dir, DMA_ATTR_SKIP_CPU_SYNC);
 
 	sg_free_table(sgt);
 	kfree(sgt);
@@ -690,8 +736,14 @@ static int tegra_gem_prime_begin_cpu_access(struct dma_buf *buf,
 	struct tegra_bo *bo = to_tegra_bo(gem);
 	struct drm_device *drm = gem->dev;
 
+	if (tegra_gem_cpu_sync_probe(bo, BIT(0))) {
+		/* Order loads after completion; this is not cache maintenance. */
+		rmb();
+		return 0;
+	}
+
 	if (bo->pages)
-		dma_sync_sgtable_for_cpu(drm->dev, bo->sgt, DMA_FROM_DEVICE);
+		dma_sync_sgtable_for_cpu(drm->dev, bo->sgt, DMA_BIDIRECTIONAL);
 
 	return 0;
 }
@@ -703,8 +755,14 @@ static int tegra_gem_prime_end_cpu_access(struct dma_buf *buf,
 	struct tegra_bo *bo = to_tegra_bo(gem);
 	struct drm_device *drm = gem->dev;
 
+	if (tegra_gem_cpu_sync_probe(bo, BIT(1))) {
+		/* Drain WC stores, including the ARM outer synchronization. */
+		wmb();
+		return 0;
+	}
+
 	if (bo->pages)
-		dma_sync_sgtable_for_device(drm->dev, bo->sgt, DMA_TO_DEVICE);
+		dma_sync_sgtable_for_device(drm->dev, bo->sgt, DMA_BIDIRECTIONAL);
 
 	return 0;
 }

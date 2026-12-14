@@ -64,6 +64,7 @@ struct tegra_bo {
 	struct drm_mm_node *mm;
 	unsigned long num_pages;
 	struct page **pages;
+	bool native_wc_ready;
 	/* size of IOMMU mapping */
 	size_t size;
 

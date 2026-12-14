@@ -1227,6 +1227,14 @@ static void tps65910_shutdown(struct platform_device *pdev)
 	int i;
 
 	/*
+	 * Surface RT needs the external sleep input to keep the CPU rail on until
+	 * the PMIC receives DEV_OFF or DEV_OFF_RST.
+	 */
+	if ((system_state == SYSTEM_POWER_OFF || system_state == SYSTEM_RESTART) &&
+	    of_machine_is_compatible("microsoft,surface-rt"))
+		return;
+
+	/*
 	 * Before bootloader jumps to kernel, it makes sure that required
 	 * external control signals are in desired state so that given rails
 	 * can be configure accordingly.

@@ -66,10 +66,31 @@ static bool host1x_syncpt_fence_enable_signaling(struct dma_fence *f)
 	return true;
 }
 
+static void host1x_syncpt_fence_release_work(struct work_struct *work)
+{
+	struct host1x_syncpt_fence *sf =
+		container_of(work, struct host1x_syncpt_fence, release_work);
+
+	host1x_syncpt_put(sf->sp);
+	dma_fence_free(&sf->base);
+}
+
+static void host1x_syncpt_fence_release(struct dma_fence *f)
+{
+	struct host1x_syncpt_fence *sf = to_host1x_fence(f);
+
+	/* Last put may run under the interrupt/fence lock. Syncpoint release
+	 * takes a mutex, so defer it to process context. Exported fences can
+	 * outlive both the submitting job and its userspace channel.
+	 */
+	schedule_work(&sf->release_work);
+}
+
 static const struct dma_fence_ops host1x_syncpt_fence_ops = {
 	.get_driver_name = host1x_syncpt_fence_get_driver_name,
 	.get_timeline_name = host1x_syncpt_fence_get_timeline_name,
 	.enable_signaling = host1x_syncpt_fence_enable_signaling,
+	.release = host1x_syncpt_fence_release,
 };
 
 void host1x_fence_signal(struct host1x_syncpt_fence *f)
@@ -131,7 +152,7 @@ struct dma_fence *host1x_fence_create(struct host1x_syncpt *sp, u32 threshold,
 	if (!fence)
 		return ERR_PTR(-ENOMEM);
 
-	fence->sp = sp;
+	fence->sp = host1x_syncpt_get(sp);
 	fence->threshold = threshold;
 	fence->timeout = timeout;
 
@@ -139,6 +160,7 @@ struct dma_fence *host1x_fence_create(struct host1x_syncpt *sp, u32 threshold,
 		       dma_fence_context_alloc(1), 0);
 
 	INIT_DELAYED_WORK(&fence->timeout_work, do_fence_timeout);
+	INIT_WORK(&fence->release_work, host1x_syncpt_fence_release_work);
 
 	return &fence->base;
 }

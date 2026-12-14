@@ -4,6 +4,11 @@
 #ifndef _TEGRA_DRM_UAPI_SUBMIT_H
 #define _TEGRA_DRM_UAPI_SUBMIT_H
 
+struct tegra_drm_gather_pool;
+
+int tegra_drm_gather_pool_init(struct tegra_drm_context *context, struct device *dev);
+void tegra_drm_gather_pool_destroy(struct tegra_drm_gather_pool *pool);
+
 struct tegra_drm_used_mapping {
 	struct tegra_drm_mapping *mapping;
 	u32 flags;

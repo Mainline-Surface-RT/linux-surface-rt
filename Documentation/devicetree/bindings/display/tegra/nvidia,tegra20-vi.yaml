@@ -52,6 +52,10 @@ properties:
   iommus:
     maxItems: 1
 
+  memory-region:
+    maxItems: 1
+    description: Optional dedicated DMA pool for contiguous capture buffers.
+
   interconnects:
     minItems: 4
     maxItems: 5

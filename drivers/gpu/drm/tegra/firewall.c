@@ -68,6 +68,51 @@ static int fw_check_regs_seq(struct tegra_drm_firewall *fw, u32 offset,
 {
 	u32 i;
 
+	if (count > fw->end - fw->pos)
+		return -EINVAL;
+
+	/* Only address-register values need to be read from the coherent
+	 * payload. INCR packets cannot change class or register semantics;
+	 * let clients with an immutable map find the relevant words directly.
+	 * Keep the original per-value check for every address we encounter.
+	 */
+	if (incr && fw->client->ops->is_addr_reg &&
+	    fw->client->ops->next_addr_reg) {
+		u32 pos = fw->pos, reg = offset, end = offset + count;
+
+		while (reg < end) {
+			u32 next = fw->client->ops->next_addr_reg(
+				fw->client->base.dev, fw->class, reg, end);
+
+			if (next >= end)
+				break;
+			if (next < reg)
+				return -EINVAL;
+
+			fw->pos = pos + next - offset;
+			if (fw_check_reg(fw, next))
+				return -EINVAL;
+			reg = next + 1;
+		}
+		fw->pos = pos + count;
+		return 0;
+	}
+
+	/*
+	 * NONINCR shader uploads repeatedly write the same data register.
+	 * Its address-register classification cannot change within this
+	 * packet. Skip non-address payloads without reading every word from
+	 * the coherent command buffer or calling the classifier per word.
+	 * Address-register payloads still require validation of every value.
+	 */
+	if (!incr && count &&
+	    (!fw->client->ops->is_addr_reg ||
+	     !fw->client->ops->is_addr_reg(fw->client->base.dev, fw->class,
+					 offset))) {
+		fw->pos += count;
+		return 0;
+	}
+
 	for (i = 0; i < count; i++) {
 		if (fw_check_reg(fw, offset))
 			return -EINVAL;

@@ -167,10 +167,38 @@ static int gr3d_is_addr_reg(struct device *dev, u32 class, u32 offset)
 	return 0;
 }
 
+/* Match gr3d_is_addr_reg() without scanning non-address register writes.
+ * The bitmap is populated at probe and remains immutable for every job.
+ */
+static u32 gr3d_next_addr_reg(struct device *dev, u32 class, u32 offset, u32 end)
+{
+	struct gr3d *gr3d = dev_get_drvdata(dev);
+	unsigned long next;
+	u32 limit;
+
+	switch (class) {
+	case HOST1X_CLASS_HOST1X:
+		return offset <= 0x2b && 0x2b < end ? 0x2b : end;
+
+	case HOST1X_CLASS_GR3D:
+		limit = min_t(u32, end, GR3D_NUM_REGS);
+		if (offset >= limit)
+			break;
+
+		next = find_next_bit(gr3d->addr_regs, limit, offset);
+		if (next < limit)
+			return next;
+		break;
+	}
+
+	return end;
+}
+
 static const struct tegra_drm_client_ops gr3d_ops = {
 	.open_channel = gr3d_open_channel,
 	.close_channel = gr3d_close_channel,
 	.is_addr_reg = gr3d_is_addr_reg,
+	.next_addr_reg = gr3d_next_addr_reg,
 	.submit = tegra_drm_submit,
 };
 
@@ -436,6 +464,126 @@ static int gr3d_get_clocks(struct device *dev, struct gr3d *gr3d)
 	return 0;
 }
 
+/* Surface RT has no GR3D devfreq governor. Avoid leaving both engines at
+ * CAR's 300 MHz initialization rate for the entire Android session. Use only
+ * an OPP accepted by the SoC speedo filter, with normal GENPD voltage votes.
+ * Runtime PM still gates the clocks and power domains while idle. */
+static unsigned long active_freq = 520000000;
+module_param(active_freq, ulong, 0444);
+MODULE_PARM_DESC(active_freq, "Surface RT active GPU frequency ceiling in Hz (0 keeps boot rate)");
+
+static int gr3d_surface_rt_reparent(struct clk *clk, struct clk *parent,
+				  unsigned long target)
+{
+	unsigned long parent_rate = clk_get_rate(parent);
+	unsigned long rate = min(target, 100000000UL);
+	int err;
+
+	if (!parent_rate)
+		return -EINVAL;
+
+	/* Retain enough division for the new source even at a low OPP. */
+	rate = min(rate, clk_get_rate(clk_get_parent(clk)) /
+		   DIV_ROUND_UP(parent_rate, target));
+	if (!rate)
+		return -ERANGE;
+
+	err = clk_set_rate(clk, rate);
+	if (err)
+		return err;
+
+	return clk_set_parent(clk, parent);
+}
+
+/* GR3D has an integer divider. A 520 MHz ceiling gives only 300 MHz from
+ * PLL_C at 600 MHz or 375 MHz from PLL_M at 750 MHz, whereas the fixed
+ * PLL_P can supply 408 MHz. Compare existing sources without retuning
+ * shared PLLs or exceeding the speedo-filtered OPP.
+ */
+static void gr3d_surface_rt_active_opp(struct device *dev, struct gr3d *gr3d)
+{
+	static const char * const parent_names[] = { "pll_m", "pll_p" };
+	struct dev_pm_opp *opp;
+	struct clk *candidate = NULL;
+	const char *candidate_name = "none";
+	unsigned long target = active_freq, parent_rate = 0, candidate_rate = 0;
+	unsigned int i;
+	int err;
+
+	if (!target || !of_machine_is_compatible("microsoft,surface-rt"))
+		return;
+
+	opp = dev_pm_opp_find_freq_floor(dev, &target);
+	if (IS_ERR(opp)) {
+		dev_warn(dev, "no supported active OPP: %ld\n", PTR_ERR(opp));
+		return;
+	}
+	/* Vote for the full allowed OPP before reparenting. set_rate() would
+	 * instead vote for the old parent's rounded (300 MHz) frequency. */
+	err = dev_pm_opp_set_opp(dev, opp);
+	dev_pm_opp_put(opp);
+	if (err) {
+		dev_warn(dev, "active OPP %lu failed: %d\n", target, err);
+		return;
+	}
+
+	for (i = 0; i < ARRAY_SIZE(parent_names); i++) {
+		struct clk *parent = clk_get_sys(NULL, parent_names[i]);
+		unsigned long rate, rounded;
+
+		if (IS_ERR(parent))
+			continue;
+
+		rate = clk_get_rate(parent);
+		rounded = rate ? DIV_ROUND_UP(rate, DIV_ROUND_UP(rate, target)) : 0;
+		if (rounded <= target && rounded > candidate_rate) {
+			if (candidate)
+				clk_put(candidate);
+			candidate = parent;
+			candidate_name = parent_names[i];
+			parent_rate = rate;
+			candidate_rate = rounded;
+		} else {
+			clk_put(parent);
+		}
+	}
+
+	for (i = 0; i < gr3d->nclocks; i++) {
+		struct clk *clk = gr3d->clocks[i].clk;
+		struct clk *old_parent = clk_get_parent(clk);
+		unsigned long old_rate = clk_get_rate(clk);
+		long rounded = clk_round_rate(clk, target);
+
+		if (candidate_rate && candidate_rate <= target &&
+		    rounded > 0 && candidate_rate > rounded) {
+			/* Slow down first, so changing the mux cannot transiently
+			 * overclock an engine whose clock is already enabled. */
+			err = gr3d_surface_rt_reparent(clk, candidate, target);
+			if (err) {
+				clk_set_rate(clk, min(old_rate, target));
+				dev_warn(dev, "GPU clock %u reparent failed: %d\n", i, err);
+				continue;
+			}
+		}
+		rounded = clk_round_rate(clk, target);
+		if (rounded <= 0 || rounded > target) {
+			/* Retain the higher voltage vote while restoring clocks. */
+			if (!gr3d_surface_rt_reparent(clk, old_parent, target))
+				clk_set_rate(clk, min(old_rate, target));
+			dev_warn(dev, "GPU clock %u cannot reach OPP safely\n", i);
+			continue;
+		}
+		err = clk_set_rate(clk, rounded);
+		if (err)
+			dev_warn(dev, "GPU clock %u rate failed: %d\n", i, err);
+	}
+	if (candidate)
+		clk_put(candidate);
+	dev_info(dev, "Surface RT active OPP ceiling=%lu source=%s/%lu primary=%lu secondary=%lu Hz\n",
+		 target, candidate_name, parent_rate, clk_get_rate(gr3d->clocks[0].clk),
+		 gr3d->nclocks > 1 ? clk_get_rate(gr3d->clocks[1].clk) : 0);
+}
+
 static int gr3d_get_resets(struct device *dev, struct gr3d *gr3d)
 {
 	int err;
@@ -513,6 +661,15 @@ static int gr3d_probe(struct platform_device *pdev)
 		return err;
 	}
 
+	/* ponytail: runtime PM включался внутри runtime_resume (курица и яйцо) -> -EACCES при submit */
+	pm_runtime_enable(&pdev->dev);
+	pm_runtime_use_autosuspend(&pdev->dev);
+	pm_runtime_set_autosuspend_delay(&pdev->dev, 500);
+	/* GENPD must see runtime PM enabled to cache the voltage vote while
+	 * the engines are suspended (same rule as tegra_core_dev_init_opp_state). */
+	gr3d_surface_rt_active_opp(&pdev->dev, gr3d);
+
+
 	/* initialize address register map */
 	for (i = 0; i < ARRAY_SIZE(gr3d_addr_regs); i++)
 		set_bit(gr3d_addr_regs[i], gr3d->addr_regs);
@@ -577,10 +734,6 @@ static int __maybe_unused gr3d_runtime_resume(struct device *dev)
 		dev_err(dev, "failed to deassert reset: %d\n", err);
 		goto disable_clk;
 	}
-
-	pm_runtime_enable(dev);
-	pm_runtime_use_autosuspend(dev);
-	pm_runtime_set_autosuspend_delay(dev, 500);
 
 	return 0;
 

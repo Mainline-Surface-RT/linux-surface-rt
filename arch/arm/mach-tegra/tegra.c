@@ -15,6 +15,9 @@
 #include <linux/irqchip.h>
 #include <linux/irqdomain.h>
 #include <linux/kernel.h>
+#include <linux/memblock.h>
+#include <linux/pstore_ram.h>
+#include <linux/sizes.h>
 #include <linux/of_address.h>
 #include <linux/of_fdt.h>
 #include <linux/of.h>
@@ -118,12 +121,39 @@ static void __init tegra_boot_config_table_init(void)
 	tegra_partition_table_setup(pt_addr, pt_size);
 }
 
+static struct ramoops_platform_data surface_rt_console = {
+	.mem_size = SZ_1M,
+	.console_size = SZ_512K,
+	.record_size = SZ_128K,
+	.max_reason = KMSG_DUMP_SHUTDOWN,
+};
+
+static void __init surface_rt_reserve_console(void)
+{
+	phys_addr_t addr;
+
+	if (!IS_ENABLED(CONFIG_PSTORE_RAM) ||
+	    !of_machine_is_compatible("microsoft,surface-rt"))
+		return;
+
+	/* Use only free conventional RAM, outside firmware's upper allocations.
+	 * Failure disables the diagnostic; never overwrite an occupied region. */
+	addr = memblock_phys_alloc_range(SZ_1M, SZ_1M, 0x90000000, 0xb0000000);
+	if (!addr) {
+		pr_warn("Surface RT: unable to reserve RAM console\n");
+		return;
+	}
+	surface_rt_console.mem_address = addr;
+	pr_info("Surface RT: reserved RAM console at %pa size 1MiB\n", &addr);
+}
+
 static void __init tegra_init_early(void)
 {
 	of_register_trusted_foundations();
 	tegra_boot_config_table_init();
 	tegra_cpu_reset_handler_init();
 	call_firmware_op(l2x0_init);
+	surface_rt_reserve_console();
 }
 
 static void __init tegra_dt_init_irq(void)
@@ -137,6 +167,16 @@ static void __init tegra_dt_init(void)
 	struct device *parent = tegra_soc_device_register();
 
 	of_platform_default_populate(NULL, NULL, parent);
+	if (IS_ENABLED(CONFIG_PSTORE_RAM) && surface_rt_console.mem_address) {
+		struct platform_device *pdev;
+
+		pdev = platform_device_register_data(NULL, "ramoops", -1,
+						     &surface_rt_console,
+						     sizeof(surface_rt_console));
+		if (IS_ERR(pdev))
+			pr_warn("Surface RT: RAM console registration failed: %ld\n",
+				PTR_ERR(pdev));
+	}
 }
 
 static void __init tegra_dt_init_late(void)

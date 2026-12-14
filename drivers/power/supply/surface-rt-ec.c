@@ -374,6 +374,18 @@ static int srt_ec_probe(struct i2c_client *client)
 	return 0;
 }
 
+static void srt_ec_shutdown(struct i2c_client *client)
+{
+	struct srt_ec_device *srt = i2c_get_clientdata(client);
+
+	/* devm cleanup runs on detach, not system shutdown. Stop notifications
+	 * and self-rearming I2C polling before the PMIC power/reset handlers.
+	 * Keep the EC enable GPIO asserted: its power-control role is unknown.
+	 */
+	disable_irq(client->irq);
+	disable_delayed_work_sync(&srt->poll_work);
+}
+
 static int srt_ec_suspend(struct device *dev)
 {
 	struct srt_ec_device *srt = dev_get_drvdata(dev);
@@ -407,6 +419,7 @@ static struct i2c_driver srt_ec_driver = {
 		.pm = &srt_ec_pm_ops,
 	},
 	.probe = srt_ec_probe,
+	.shutdown = srt_ec_shutdown,
 };
 module_i2c_driver(srt_ec_driver);
 

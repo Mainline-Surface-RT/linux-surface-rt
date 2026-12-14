@@ -10,6 +10,7 @@
 #include <drm/drm_utils.h>
 
 #include "drm.h"
+#include "submit.h"
 #include "uapi.h"
 
 static void tegra_drm_mapping_release(struct kref *ref)
@@ -40,6 +41,7 @@ static void tegra_drm_channel_context_close(struct tegra_drm_context *context)
 		tegra_drm_mapping_put(mapping);
 
 	xa_destroy(&context->mappings);
+	tegra_drm_gather_pool_destroy(context->gather_pool);
 
 	host1x_channel_put(context->channel);
 
@@ -135,10 +137,14 @@ int tegra_drm_ioctl_channel_open(struct drm_device *drm, void *data, struct drm_
 		}
 	}
 
+	err = tegra_drm_gather_pool_init(context, drm->dev);
+	if (err)
+		goto put_memctx;
+
 	err = xa_alloc(&fpriv->contexts, &args->context, context, XA_LIMIT(1, U32_MAX),
 		       GFP_KERNEL);
 	if (err < 0)
-		goto put_memctx;
+		goto put_gather_pool;
 
 	context->client = client;
 	xa_init_flags(&context->mappings, XA_FLAGS_ALLOC1);
@@ -151,6 +157,8 @@ int tegra_drm_ioctl_channel_open(struct drm_device *drm, void *data, struct drm_
 
 	return 0;
 
+put_gather_pool:
+	tegra_drm_gather_pool_destroy(context->gather_pool);
 put_memctx:
 	if (context->memory_context)
 		host1x_memory_context_put(context->memory_context);

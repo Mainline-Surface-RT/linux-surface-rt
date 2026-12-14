@@ -2438,11 +2438,15 @@ int mwifiex_sta_init_cmd(struct mwifiex_private *priv, u8 first_sta)
 			return -1;
 
 		if (priv->bss_type != MWIFIEX_BSS_TYPE_UAP) {
-			/* Enable IEEE PS by default */
-			priv->adapter->ps_mode = MWIFIEX_802_11_POWER_MODE_PSP;
+			bool no_ps = mwifiex_surface_rt_no_ps(adapter);
+
+			priv->adapter->ps_mode = no_ps ?
+				MWIFIEX_802_11_POWER_MODE_CAM :
+				MWIFIEX_802_11_POWER_MODE_PSP;
 			ret = mwifiex_send_cmd(priv,
 					       HostCmd_CMD_802_11_PS_MODE_ENH,
-					       EN_AUTO_PS, BITMAP_STA_PS, NULL,
+					       no_ps ? DIS_AUTO_PS : EN_AUTO_PS,
+					       BITMAP_STA_PS, NULL,
 					       true);
 			if (ret)
 				return -1;
@@ -2460,8 +2464,14 @@ int mwifiex_sta_init_cmd(struct mwifiex_private *priv, u8 first_sta)
 				return -1;
 		}
 
-		mwifiex_send_cmd(priv, HostCmd_CMD_CHAN_REGION_CFG,
-				 HostCmd_ACT_GEN_GET, 0, NULL, true);
+		/* SD8797 FP62_WIN7 14.62.17.p215 has no CHAN_REGION_CFG.
+		 * Retain the region from GET_HW_SPEC and cfg80211's regulatory
+		 * restrictions instead of requesting unavailable optional data.
+		 */
+		if (adapter->iface_type != MWIFIEX_SDIO ||
+		    adapter->fw_release_number != 0xd70e3e11)
+			mwifiex_send_cmd(priv, HostCmd_CMD_CHAN_REGION_CFG,
+					 HostCmd_ACT_GEN_GET, 0, NULL, true);
 	}
 
 	/* get tx rate */
@@ -2493,7 +2503,14 @@ int mwifiex_sta_init_cmd(struct mwifiex_private *priv, u8 first_sta)
 	if (ret)
 		return -1;
 
-	if (!disable_auto_ds && first_sta &&
+	if (mwifiex_surface_rt_no_ps(adapter) && first_sta &&
+	    priv->bss_type != MWIFIEX_BSS_TYPE_UAP) {
+		ret = mwifiex_disable_auto_ds(priv);
+		if (ret)
+			return ret;
+		mwifiex_dbg(adapter, MSG,
+			    "Surface RT test policy: IEEE PS and auto deep sleep disabled\n");
+	} else if (!disable_auto_ds && first_sta &&
 	    priv->bss_type != MWIFIEX_BSS_TYPE_UAP) {
 		/* Enable auto deep sleep */
 		auto_ds.auto_ds = DEEP_SLEEP_ON;

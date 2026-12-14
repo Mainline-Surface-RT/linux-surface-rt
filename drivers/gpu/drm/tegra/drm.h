@@ -61,6 +61,7 @@ static inline struct host1x *tegra_drm_to_host1x(struct tegra_drm *tegra)
 }
 
 struct tegra_drm_client;
+struct tegra_drm_gather_pool;
 
 struct tegra_drm_context {
 	struct tegra_drm_client *client;
@@ -72,6 +73,7 @@ struct tegra_drm_context {
 	/* Only used by new UAPI. */
 	struct xarray mappings;
 	struct host1x_memory_context *memory_context;
+	struct tegra_drm_gather_pool *gather_pool;
 };
 
 struct tegra_drm_client_ops {
@@ -79,6 +81,10 @@ struct tegra_drm_client_ops {
 			    struct tegra_drm_context *context);
 	void (*close_channel)(struct tegra_drm_context *context);
 	int (*is_addr_reg)(struct device *dev, u32 class, u32 offset);
+	/* Optional immutable address-register lookup in [offset, end).
+	 * Return end when the range contains no address register.
+	 */
+	u32 (*next_addr_reg)(struct device *dev, u32 class, u32 offset, u32 end);
 	int (*is_valid_class)(u32 class);
 	int (*submit)(struct tegra_drm_context *context,
 		      struct drm_tegra_submit *args, struct drm_device *drm,

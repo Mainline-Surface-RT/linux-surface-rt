@@ -32,12 +32,17 @@
 		stdout-path = "serial0:115200n8";
 	};
 
+	/* 1 GiB for EFI compatibility */
 	memory@80000000 {
-		reg = <0x80000000 0x80000000>;
+		reg = <0x80000000 0x40000000>;
 	};
 
 	host1x@50000000 {
 		lcd: dc@54200000 {
+			/* Use the display PLL for the internal panel's pixel clock. */
+			clocks = <&tegra_car TEGRA30_CLK_DISP1>,
+				 <&tegra_car TEGRA30_CLK_PLL_D_OUT0>;
+
 			rgb {
 				status = "okay";
 
@@ -85,11 +90,36 @@
 				nvidia,enable-input = <TEGRA_PIN_ENABLE>;
 			};
 
+			power-key {
+				nvidia,pins = "pv0";
+				nvidia,function = "rsvd1";
+				nvidia,pull = <TEGRA_PIN_PULL_UP>;
+				nvidia,tristate = <TEGRA_PIN_DISABLE>;
+				nvidia,enable-input = <TEGRA_PIN_ENABLE>;
+			};
+
+			windows-key {
+				nvidia,pins = "kb_row13_ps5";
+				nvidia,function = "kbc";
+				nvidia,pull = <TEGRA_PIN_PULL_UP>;
+				nvidia,tristate = <TEGRA_PIN_DISABLE>;
+				nvidia,enable-input = <TEGRA_PIN_ENABLE>;
+			};
+
 			vol-keys {
-				nvidia,pins = "kb_row14_ps6", //down
-					      "kb_row15_ps7"; //up
-				nvidia,pull = <TEGRA_PIN_PULL_NONE>;
-				nvidia,tristate = <TEGRA_PIN_ENABLE>;
+				nvidia,pins = "kb_row14_ps6",
+					      "kb_row15_ps7";
+				nvidia,function = "kbc";
+				nvidia,pull = <TEGRA_PIN_PULL_UP>;
+				nvidia,tristate = <TEGRA_PIN_DISABLE>;
+				nvidia,enable-input = <TEGRA_PIN_ENABLE>;
+			};
+
+			touch-interrupt {
+				nvidia,pins = "gmi_cs4_n_pk2";
+				nvidia,function = "rsvd1";
+				nvidia,pull = <TEGRA_PIN_PULL_UP>;
+				nvidia,tristate = <TEGRA_PIN_DISABLE>;
 				nvidia,enable-input = <TEGRA_PIN_ENABLE>;
 			};
 
@@ -237,6 +267,10 @@
 			compatible = "wlf,wm8962";
 			reg = <0x1a>;
 
+			/* GPIO2 and GPIO5 carry the built-in PDM microphone signals. */
+			gpio-cfg = <0x0000 0x0013 0x0000 0x0000 0x8014 0x0000>;
+			wlf,dmic-startup-delay-ms = <250>;
+
 			interrupt-parent = <&gpio>;
 			interrupts = <TEGRA_GPIO(W, 3) IRQ_TYPE_LEVEL_HIGH>;
 
@@ -268,8 +302,6 @@
 
 			#gpio-cells = <2>;
 			gpio-controller;
-
-			// TODO supplies
 
 			pmic-sleep-hog {
 				gpio-hog;
@@ -318,6 +350,8 @@
 					regulator-min-microvolt = <2800000>;
 					regulator-max-microvolt = <2800000>;
 					regulator-boot-on;
+					/* The Cover must be powered before hotplug can probe it. */
+					regulator-always-on;
 				};
 
 				ldo4 {
@@ -334,7 +368,7 @@
 					regulator-max-microvolt = <3300000>;
 				};
 
-				ldo6 {
+				vdd_dsi_csi: ldo6 {
 					regulator-name = "avdd_dsi_csi";
 					regulator-min-microvolt = <1200000>;
 					regulator-max-microvolt = <1200000>;
@@ -741,6 +775,8 @@
 		regulator-name = "usb1_vbus";
 		regulator-min-microvolt = <5000000>;
 		regulator-max-microvolt = <5000000>;
+		regulator-always-on;
+		regulator-boot-on;
 		gpio = <&gpio TEGRA_GPIO(DD, 6) GPIO_ACTIVE_HIGH>;
 		enable-active-high;
 		gpio-open-drain;
@@ -816,10 +852,11 @@
 		nvidia,model = "Microsoft Surface RT WM8962";
 
 		nvidia,audio-routing =
-			"Headphone Jack", "HPOUTR",
-			"Headphone Jack", "HPOUTL",
+			"Headphones", "HPOUTR",
+			"Headphones", "HPOUTL",
 			"Int Spk", "SPKOUTR",
-			"Int Spk", "SPKOUTL";
+			"Int Spk", "SPKOUTL",
+			"DMICDAT", "Int Mic";
 
 		nvidia,i2s-controller = <&tegra_i2s1>;
 		nvidia,audio-codec = <&wm8962>;
@@ -1802,3 +1839,5 @@
 		};
 	};
 };
+
+#include "tegra30-microsoft-surface-rt-camera.dtsi"

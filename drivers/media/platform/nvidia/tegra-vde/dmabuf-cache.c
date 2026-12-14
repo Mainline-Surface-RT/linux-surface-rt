@@ -76,14 +76,12 @@ int tegra_vde_dmabuf_cache_map(struct tegra_vde *vde,
 	mutex_lock(&vde->map_lock);
 
 	list_for_each_entry(entry, &vde->map_list, list) {
-		if (entry->a->dmabuf != dmabuf)
+		if (entry->a->dmabuf != dmabuf || entry->dma_dir != dma_dir)
 			continue;
 
-		if (!cancel_delayed_work(&entry->dwork))
+		/* Reuse an active attachment or cancel its delayed destruction. */
+		if (!entry->refcnt && !cancel_delayed_work(&entry->dwork))
 			continue;
-
-		if (entry->dma_dir != dma_dir)
-			entry->dma_dir = DMA_BIDIRECTIONAL;
 
 		dma_buf_put(dmabuf);
 
@@ -161,6 +159,19 @@ err_unlock:
 	return err;
 }
 
+static bool tegra_vde_can_defer_unmap(struct tegra_vde *vde)
+{
+	struct tegra_vde_cache_entry *entry;
+	unsigned int idle = 0;
+
+	/* Cap the number of detached pictures still pinned in memory. */
+	list_for_each_entry(entry, &vde->map_list, list)
+		if (!entry->refcnt && ++idle > 8)
+			return false;
+
+	return true;
+}
+
 void tegra_vde_dmabuf_cache_unmap(struct tegra_vde *vde,
 				  struct dma_buf_attachment *a,
 				  bool release)
@@ -176,7 +187,7 @@ void tegra_vde_dmabuf_cache_unmap(struct tegra_vde *vde,
 		WARN_ON_ONCE(!entry->refcnt);
 
 		if (--entry->refcnt == 0) {
-			if (release)
+			if (release || !tegra_vde_can_defer_unmap(vde))
 				tegra_vde_release_entry(entry);
 			else
 				schedule_delayed_work(&entry->dwork, 5 * HZ);

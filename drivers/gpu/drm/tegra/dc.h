@@ -75,6 +75,7 @@ struct tegra_dc_soc_info {
 	bool has_win_a_without_filters;
 	bool has_win_b_vfilter_mem_client;
 	bool has_win_c_without_vert_filter;
+	bool prefer_win_c_for_overlay;
 	bool plane_tiled_memory_bandwidth_x2;
 	bool has_pll_d2_out0;
 };
@@ -690,6 +691,7 @@ int tegra_dc_rgb_exit(struct tegra_dc *dc);
 
 #define DC_WIN_BLEND_2WIN_X			0x711
 #define  BLEND_CONTROL_DEPENDENT (2 << 2)
+#define  BLEND_CONTROL_PREMULT   (3 << 2)
 
 #define DC_WIN_BLEND_2WIN_Y			0x712
 #define DC_WIN_BLEND_3WIN_XY			0x713

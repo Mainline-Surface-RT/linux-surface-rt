@@ -53,7 +53,9 @@ bool __weak efi_poweroff_required(void)
 
 static int efi_power_off(struct sys_off_data *data)
 {
+	pr_emerg("EFI shutdown: calling ResetSystem(SHUTDOWN)\n");
 	efi.reset_system(EFI_RESET_SHUTDOWN, EFI_SUCCESS, 0, NULL);
+	pr_emerg("EFI shutdown: ResetSystem returned without powering off\n");
 
 	return NOTIFY_DONE;
 }

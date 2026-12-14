@@ -19,6 +19,12 @@
 
 #define SDIO_VERSION	"1.0"
 
+/* Select a complete firmware image at probe/boot time, keeping the normal
+ * per-device/strap selection when no override is supplied. */
+static char *firmware_name;
+module_param(firmware_name, charp, 0444);
+MODULE_PARM_DESC(firmware_name, "SDIO firmware filename (default: device selection)");
+
 static void mwifiex_sdio_work(struct work_struct *work);
 
 static const struct mwifiex_if_ops sdio_ops;
@@ -2512,7 +2518,13 @@ static int mwifiex_register_dev(struct mwifiex_adapter *adapter)
 		if ((val & card->reg->host_strap_mask) == card->reg->host_strap_value)
 			firmware = card->firmware_sdiouart;
 	}
-	strcpy(adapter->fw_name, firmware);
+	if (firmware_name)
+		firmware = firmware_name;
+	if (!*firmware || strscpy(adapter->fw_name, firmware,
+				sizeof(adapter->fw_name)) < 0) {
+		mwifiex_dbg(adapter, ERROR, "invalid firmware filename\n");
+		return -EINVAL;
+	}
 
 	if (card->fw_dump_enh) {
 		adapter->mem_type_mapping_tbl = generic_mem_type_map;
@@ -2642,7 +2654,15 @@ static void mwifiex_cleanup_sdio(struct mwifiex_adapter *adapter)
 {
 	struct sdio_mmc_card *card = adapter->card;
 
-	cancel_work_sync(&card->work);
+	/* A failed synchronous firmware reinit can free the adapter from
+	 * card->work itself. Waiting for that work here waits for ourselves.
+	 * Cancel any queued rerun without waiting; other callers still need
+	 * to drain the worker before freeing its buffers.
+	 */
+	if (current_work() == &card->work)
+		cancel_work(&card->work);
+	else
+		cancel_work_sync(&card->work);
 
 	kfree(card->mp_regs);
 	kfree(card->mpa_rx.len_arr);

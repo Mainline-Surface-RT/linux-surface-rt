@@ -1218,6 +1218,13 @@ int mwifiex_process_sta_cmdresp(struct mwifiex_private *priv, u16 cmdresp_no,
 
 	/* If the command is not successful, cleanup and return failure */
 	if (resp->result != HostCmd_RESULT_OK) {
+		/* Older firmware can reject STA_CONFIGURE even while associated.
+		 * Remember only an explicit unsupported response, not transient
+		 * failures, so channel queries do not keep submitting this command.
+		 */
+		if (cmdresp_no == HostCmd_CMD_STA_CONFIGURE &&
+		    le16_to_cpu(resp->result) == HostCmd_RESULT_NOT_SUPPORT)
+			WRITE_ONCE(priv->sta_configure_unsupported, true);
 		mwifiex_process_cmdresp_error(priv, resp);
 		return -1;
 	}

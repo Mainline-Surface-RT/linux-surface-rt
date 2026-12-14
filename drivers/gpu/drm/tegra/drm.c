@@ -43,6 +43,10 @@
 #define CARVEOUT_SZ SZ_64M
 #define CDMA_GATHER_FETCHES_MAX_NB 16383
 
+static bool async_primary_flip;
+module_param(async_primary_flip, bool, 0444);
+MODULE_PARM_DESC(async_primary_flip, "Enable Tegra30 asynchronous primary page flips");
+
 static int tegra_atomic_check(struct drm_device *drm,
 			      struct drm_atomic_state *state)
 {
@@ -881,7 +885,8 @@ static void tegra_debugfs_init(struct drm_minor *minor)
 
 static const struct drm_driver tegra_drm_driver = {
 	.driver_features = DRIVER_MODESET | DRIVER_GEM |
-			   DRIVER_ATOMIC | DRIVER_RENDER | DRIVER_SYNCOBJ,
+			   DRIVER_ATOMIC | DRIVER_RENDER | DRIVER_SYNCOBJ |
+			   DRIVER_SYNCOBJ_TIMELINE,
 	.open = tegra_drm_open,
 	.postclose = tegra_drm_postclose,
 
@@ -1180,6 +1185,8 @@ static int host1x_drm_probe(struct host1x_device *dev)
 	drm->mode_config.max_height = 0;
 
 	drm->mode_config.normalize_zpos = true;
+	drm->mode_config.async_page_flip = async_primary_flip &&
+					    of_machine_is_compatible("nvidia,tegra30");
 
 	drm->mode_config.funcs = &tegra_drm_mode_config_funcs;
 	drm->mode_config.helper_private = &tegra_drm_mode_config_helpers;

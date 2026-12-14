@@ -1,0 +1,34 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "tegra30-microsoft-surface-rt-efi.dts"
+
+/ {
+	memory@80000000 {
+		reg = <0x80000000 0x80000000>;
+	};
+};
+
+/* Match the power configuration of the Surface RT 2 GiB EFI profile. */
+&{/i2c@7000d000/pmic@2d} {
+	/delete-property/ ti,en-gpio-sleep;
+	/delete-property/ ti,sleep-enable;
+	/delete-property/ ti,sleep-keep-ck32k;
+	/delete-property/ wakeup-source;
+	/delete-node/ pmic-sleep-hog;
+};
+
+&{/usb@7d000000} {
+	compatible = "nvidia,tegra30-udc";
+	dr_mode = "otg";
+	vbus-supply = <&usb1_5v0_vbus>;
+	role-switch-default-mode = "host";
+	usb-role-switch;
+};
+
+&{/usb-phy@7d000000} {
+	/delete-property/ vbus-supply;
+	dr_mode = "otg";
+	nvidia,hssync-start-delay = <0>;
+	nvidia,xcvr-lsfslew = <2>;
+	nvidia,xcvr-lsrslew = <2>;
+};

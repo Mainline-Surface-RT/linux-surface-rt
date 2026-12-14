@@ -1378,6 +1378,42 @@ CLK_OF_DECLARE_DRIVER(tegra30, "nvidia,tegra30-car", tegra30_clock_init);
  * early boot.  The second phase registers clocks which use RPM and this
  * is done when device drivers' core API is ready.
  */
+static bool surface_rt_gr3d_520;
+
+static int __init tegra30_surface_rt_gr3d_setup(char *value)
+{
+	return value ? kstrtobool(value, &surface_rt_gr3d_520) : -EINVAL;
+}
+early_param("tegra30.gr3d_520", tegra30_surface_rt_gr3d_setup);
+
+static void tegra30_surface_rt_gr3d_clock_table(void)
+{
+	struct tegra_clk_init_table *entry;
+
+	if (!surface_rt_gr3d_520 ||
+	    !of_machine_is_compatible("microsoft,surface-rt"))
+		return;
+
+	/* Use the 12 MHz reference's tabled PLLC rate during CAR probe,
+	 * before Host1x and the SDIO host acquire their clocks. GR3D keeps
+	 * the speedo-filtered OPP vote and can then select PLLC divided by 2.
+	 * Stay within the stock Host1x and GR2D rates on their integer dividers.
+	 */
+	for (entry = init_table; entry->clk_id < TEGRA30_CLK_CLK_MAX; entry++) {
+		switch (entry->clk_id) {
+		case TEGRA30_CLK_PLL_C:
+			entry->rate = 1040000000;
+			break;
+		case TEGRA30_CLK_HOST1X:
+			entry->rate = 149000000;
+			break;
+		case TEGRA30_CLK_GR2D:
+			entry->rate = 260000000;
+			break;
+		}
+	}
+}
+
 static int tegra30_car_probe(struct platform_device *pdev)
 {
 	struct clk *clk;
@@ -1406,6 +1442,7 @@ static int tegra30_car_probe(struct platform_device *pdev)
 	clks[TEGRA30_CLK_SCLK] = clk;
 
 	tegra_register_devclks(devclks, ARRAY_SIZE(devclks));
+	tegra30_surface_rt_gr3d_clock_table();
 	tegra_init_from_table(init_table, clks, TEGRA30_CLK_CLK_MAX);
 	tegra30_car_initialized = true;
 

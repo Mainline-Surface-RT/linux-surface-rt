@@ -13,6 +13,8 @@
 #include <linux/interrupt.h>
 #include <linux/kernel.h>
 #include <linux/kfifo.h>
+#include <linux/moduleparam.h>
+#include <linux/of.h>
 #include <linux/slab.h>
 #include <trace/events/host1x.h>
 
@@ -41,6 +43,20 @@
  * used.
  */
 #define HOST1X_PUSHBUFFER_SLOTS	511
+#define HOST1X_PUSHBUFFER_LARGE_SLOTS	1023
+
+static bool cdma_large_pushbuffer;
+module_param(cdma_large_pushbuffer, bool, 0444);
+MODULE_PARM_DESC(cdma_large_pushbuffer,
+		 "Use a two-page command push buffer on Microsoft Surface RT");
+
+static unsigned int host1x_pushbuffer_size(bool use_large, bool surface_rt)
+{
+	if (use_large && surface_rt)
+		return HOST1X_PUSHBUFFER_LARGE_SLOTS * 8;
+
+	return HOST1X_PUSHBUFFER_SLOTS * 8;
+}
 
 /*
  * Clean up push buffer resources
@@ -77,7 +93,8 @@ static int host1x_pushbuffer_init(struct push_buffer *pb)
 
 	pb->mapped = NULL;
 	pb->phys = 0;
-	pb->size = HOST1X_PUSHBUFFER_SLOTS * 8;
+	pb->size = host1x_pushbuffer_size(cdma_large_pushbuffer,
+					of_machine_is_compatible("microsoft,surface-rt"));
 
 	size = pb->size + 4;
 
@@ -381,7 +398,12 @@ void host1x_cdma_update_sync_queue(struct host1x_cdma *cdma,
 		__func__);
 
 	list_for_each_entry(job, &cdma->sync_queue, list) {
-		if (syncpt_val < job->syncpt_end) {
+		/*
+		 * Queued jobs may use different counters. Reload the job's
+		 * syncpoint and compare with wraparound, as on the timeout path.
+		 */
+		syncpt_val = host1x_syncpt_load(job->syncpt);
+		if ((s32)(syncpt_val - job->syncpt_end) < 0) {
 
 			if (!list_is_last(&job->list, &cdma->sync_queue))
 				next_job = list_next_entry(job, list);
@@ -425,7 +447,8 @@ syncpt_incr:
 		host1x_job_dump(dev, job);
 
 		/* safe to use CPU to incr syncpts */
-		host1x_hw_cdma_timeout_cpu_incr(host1x, cdma, job->first_get,
+		host1x_hw_cdma_timeout_cpu_incr(host1x, cdma, job->syncpt,
+						job->first_get,
 						syncpt_incrs, job->syncpt_end,
 						job->num_slots);
 

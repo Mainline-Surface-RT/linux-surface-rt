@@ -20,17 +20,6 @@
 
 #define MHZ			1000000
 
-static inline struct tegra_csi *
-host1x_client_to_csi(struct host1x_client *client)
-{
-	return container_of(client, struct tegra_csi, client);
-}
-
-static inline struct tegra_csi_channel *to_csi_chan(struct v4l2_subdev *subdev)
-{
-	return container_of(subdev, struct tegra_csi_channel, subdev);
-}
-
 /*
  * CSI is a separate subdevice which has 6 source pads to generate
  * test pattern. CSI subdevice pad ops are used only for TPG and
@@ -77,14 +66,47 @@ static int csi_enum_bus_code(struct v4l2_subdev *subdev,
 	return 0;
 }
 
+static int csi_get_sensor_format(struct tegra_csi_channel *chan,
+				 struct v4l2_mbus_framefmt *format)
+{
+	struct media_pad *source = media_pad_remote_pad_first(&chan->pads[0]);
+	struct v4l2_subdev_format upstream = {
+		.which = V4L2_SUBDEV_FORMAT_ACTIVE,
+	};
+	struct v4l2_subdev *sensor;
+	int ret;
+
+	if (!source || !is_media_entity_v4l2_subdev(source->entity))
+		return -ENOLINK;
+
+	sensor = media_entity_to_v4l2_subdev(source->entity);
+	upstream.pad = source->index;
+	ret = v4l2_subdev_call_state_active(sensor, pad, get_fmt, &upstream);
+	if (!ret)
+		*format = upstream.format;
+
+	return ret;
+}
+
 static int csi_get_format(struct v4l2_subdev *subdev,
 			  struct v4l2_subdev_state *sd_state,
 			  struct v4l2_subdev_format *fmt)
 {
 	struct tegra_csi_channel *csi_chan = to_csi_chan(subdev);
 
-	if (!IS_ENABLED(CONFIG_VIDEO_TEGRA_TPG))
-		return -ENOIOCTLCMD;
+	if (!IS_ENABLED(CONFIG_VIDEO_TEGRA_TPG)) {
+		if (fmt->which == V4L2_SUBDEV_FORMAT_TRY) {
+			struct v4l2_mbus_framefmt *sink =
+				v4l2_subdev_state_get_format(sd_state, 0);
+
+			if (sink->code) {
+				fmt->format = *sink;
+				return 0;
+			}
+		}
+
+		return csi_get_sensor_format(csi_chan, &fmt->format);
+	}
 
 	fmt->format = csi_chan->format;
 
@@ -188,8 +210,14 @@ static int csi_set_format(struct v4l2_subdev *subdev,
 	const struct v4l2_frmsize_discrete *sizes;
 	unsigned int i;
 
-	if (!IS_ENABLED(CONFIG_VIDEO_TEGRA_TPG))
-		return -ENOIOCTLCMD;
+	if (!IS_ENABLED(CONFIG_VIDEO_TEGRA_TPG)) {
+		if (fmt->which == V4L2_SUBDEV_FORMAT_TRY && !fmt->pad) {
+			*v4l2_subdev_state_get_format(sd_state, 0) = *format;
+			return 0;
+		}
+
+		return csi_get_format(subdev, sd_state, fmt);
+	}
 
 	sizes = v4l2_find_nearest_size(tegra_csi_tpg_sizes,
 				       ARRAY_SIZE(tegra_csi_tpg_sizes),
@@ -298,11 +326,37 @@ void tegra_csi_calc_settle_time(struct tegra_csi_channel *csi_chan,
 				   / (2 * pix_clk_mhz) - 5000) / 1000;
 }
 
+static bool tegra_csi_uses_local_calibration(struct tegra_csi_channel *chan)
+{
+	return chan->numpads == 2 && chan->csi->soc->calibration_ops;
+}
+
+static int tegra_csi_start_calibration(struct tegra_csi_channel *chan)
+{
+	struct tegra_csi *csi = chan->csi;
+
+	if (tegra_csi_uses_local_calibration(chan))
+		return csi->soc->calibration_ops->start(csi, chan->csi_port_nums[0]);
+
+	return tegra_mipi_start_calibration(chan->mipi);
+}
+
+static int tegra_csi_finish_calibration(struct tegra_csi_channel *chan)
+{
+	struct tegra_csi *csi = chan->csi;
+
+	if (tegra_csi_uses_local_calibration(chan))
+		return csi->soc->calibration_ops->finish(csi, chan->csi_port_nums[0]);
+
+	return tegra_mipi_finish_calibration(chan->mipi);
+}
+
 static int tegra_csi_enable_stream(struct v4l2_subdev *subdev)
 {
 	struct tegra_vi_channel *chan = v4l2_get_subdev_hostdata(subdev);
 	struct tegra_csi_channel *csi_chan = to_csi_chan(subdev);
 	struct tegra_csi *csi = csi_chan->csi;
+	bool calibrate = csi_chan->mipi || tegra_csi_uses_local_calibration(csi_chan);
 	int ret, err;
 
 	ret = pm_runtime_resume_and_get(csi->dev);
@@ -319,6 +373,9 @@ static int tegra_csi_enable_stream(struct v4l2_subdev *subdev)
 			goto rpm_put;
 		}
 
+	}
+
+	if (calibrate) {
 		/*
 		 * CSI MIPI pads PULLUP, PULLDN and TERM impedances need to
 		 * be calibrated after power on.
@@ -326,7 +383,7 @@ static int tegra_csi_enable_stream(struct v4l2_subdev *subdev)
 		 * be latched and applied to the pads when link is in LP11
 		 * state during start of sensor streaming.
 		 */
-		ret = tegra_mipi_start_calibration(csi_chan->mipi);
+		ret = tegra_csi_start_calibration(csi_chan);
 		if (ret < 0) {
 			dev_err(csi->dev,
 				"failed to start MIPI calibration: %d\n", ret);
@@ -345,7 +402,7 @@ static int tegra_csi_enable_stream(struct v4l2_subdev *subdev)
 	if (ret < 0)
 		goto finish_calibration;
 
-	if (csi_chan->mipi) {
+	if (calibrate) {
 		struct v4l2_subdev *src_subdev;
 		/*
 		 * TRM has incorrectly documented to wait for done status from
@@ -362,7 +419,7 @@ static int tegra_csi_enable_stream(struct v4l2_subdev *subdev)
 		if (ret < 0 && ret != -ENOIOCTLCMD)
 			goto disable_csi_stream;
 
-		err = tegra_mipi_finish_calibration(csi_chan->mipi);
+		err = tegra_csi_finish_calibration(csi_chan);
 		if (err < 0)
 			dev_warn(csi->dev, "MIPI calibration failed: %d\n", err);
 	}
@@ -372,8 +429,8 @@ static int tegra_csi_enable_stream(struct v4l2_subdev *subdev)
 disable_csi_stream:
 	csi->ops->csi_stop_streaming(csi_chan);
 finish_calibration:
-	if (csi_chan->mipi)
-		tegra_mipi_finish_calibration(csi_chan->mipi);
+	if (calibrate)
+		tegra_csi_finish_calibration(csi_chan);
 disable_mipi:
 	if (csi_chan->mipi) {
 		err = tegra_mipi_disable(csi_chan->mipi);
@@ -398,7 +455,7 @@ static int tegra_csi_disable_stream(struct v4l2_subdev *subdev)
 	 * Stream-off subdevices in reverse order to stream-on.
 	 * Remote source subdev in TPG mode is same as CSI subdev.
 	 */
-	if (csi_chan->mipi) {
+	if (csi_chan->mipi || tegra_csi_uses_local_calibration(csi_chan)) {
 		struct v4l2_subdev *src_subdev;
 
 		src_subdev = tegra_channel_get_remote_source_subdev(chan);
@@ -455,6 +512,22 @@ static const struct v4l2_subdev_ops tegra_csi_ops = {
 	.pad    = &tegra_csi_pad_ops,
 };
 
+struct v4l2_subdev *tegra_channel_get_remote_csi_subdev(struct tegra_vi_channel *chan)
+{
+	struct media_pad *pad;
+	struct v4l2_subdev *subdev;
+
+	pad = media_pad_remote_pad_first(&chan->pad);
+	if (!pad)
+		return NULL;
+
+	subdev = media_entity_to_v4l2_subdev(pad->entity);
+	if (!subdev)
+		return NULL;
+
+	return subdev->ops == &tegra_csi_ops ? subdev : NULL;
+}
+
 static int tegra_csi_channel_alloc(struct tegra_csi *csi,
 				   struct device_node *node,
 				   unsigned int port_num, unsigned int lanes,
@@ -493,7 +566,8 @@ static int tegra_csi_channel_alloc(struct tegra_csi *csi,
 		chan->pads[0].flags = MEDIA_PAD_FL_SOURCE;
 	}
 
-	if (IS_ENABLED(CONFIG_VIDEO_TEGRA_TPG))
+	if (IS_ENABLED(CONFIG_VIDEO_TEGRA_TPG) ||
+	    tegra_csi_uses_local_calibration(chan))
 		return 0;
 
 	chan->mipi = tegra_mipi_request(csi->dev, node);
@@ -624,6 +698,8 @@ static int tegra_csi_channel_init(struct tegra_csi_channel *chan)
 	v4l2_set_subdevdata(subdev, chan);
 	subdev->fwnode = of_fwnode_handle(chan->of_node);
 	subdev->entity.function = MEDIA_ENT_F_VID_IF_BRIDGE;
+	if (!IS_ENABLED(CONFIG_VIDEO_TEGRA_TPG))
+		subdev->flags |= V4L2_SUBDEV_FL_HAS_DEVNODE;
 
 	/* initialize media entity pads */
 	ret = media_entity_pads_init(&subdev->entity, chan->numpads,
@@ -704,6 +780,8 @@ static int __maybe_unused csi_runtime_suspend(struct device *dev)
 
 	clk_bulk_disable_unprepare(csi->soc->num_clks, csi->clks);
 
+	regulator_disable(csi->vdd);
+
 	return 0;
 }
 
@@ -712,13 +790,23 @@ static int __maybe_unused csi_runtime_resume(struct device *dev)
 	struct tegra_csi *csi = dev_get_drvdata(dev);
 	int ret;
 
-	ret = clk_bulk_prepare_enable(csi->soc->num_clks, csi->clks);
-	if (ret < 0) {
-		dev_err(csi->dev, "failed to enable clocks: %d\n", ret);
+	ret = regulator_enable(csi->vdd);
+	if (ret) {
+		dev_err(dev, "failed to enable VDD supply: %d\n", ret);
 		return ret;
 	}
 
+	ret = clk_bulk_prepare_enable(csi->soc->num_clks, csi->clks);
+	if (ret < 0) {
+		dev_err(csi->dev, "failed to enable clocks: %d\n", ret);
+		goto disable_vdd;
+	}
+
 	return 0;
+
+disable_vdd:
+	regulator_disable(csi->vdd);
+	return ret;
 }
 
 static int tegra_csi_init(struct host1x_client *client)
@@ -796,6 +884,11 @@ static int tegra_csi_probe(struct platform_device *pdev)
 		return ret;
 	}
 
+	csi->vdd = devm_regulator_get(&pdev->dev, "avdd-dsi-csi");
+	if (IS_ERR(csi->vdd))
+		return dev_err_probe(&pdev->dev, PTR_ERR(csi->vdd),
+				     "failed to get VDD supply");
+
 	if (!pdev->dev.pm_domain) {
 		ret = -ENOENT;
 		dev_warn(&pdev->dev, "PM domain is not attached: %d\n", ret);
@@ -804,6 +897,9 @@ static int tegra_csi_probe(struct platform_device *pdev)
 
 	csi->dev = &pdev->dev;
 	csi->ops = csi->soc->ops;
+
+	mutex_init(&csi->mipi_lock);
+
 	platform_set_drvdata(pdev, csi);
 	pm_runtime_enable(&pdev->dev);
 
@@ -836,6 +932,12 @@ static void tegra_csi_remove(struct platform_device *pdev)
 }
 
 static const struct of_device_id tegra_csi_of_id_table[] = {
+#if defined(CONFIG_ARCH_TEGRA_2x_SOC)
+	{ .compatible = "nvidia,tegra20-csi", .data = &tegra20_csi_soc },
+#endif
+#if defined(CONFIG_ARCH_TEGRA_3x_SOC)
+	{ .compatible = "nvidia,tegra30-csi", .data = &tegra30_csi_soc },
+#endif
 #if defined(CONFIG_ARCH_TEGRA_210_SOC)
 	{ .compatible = "nvidia,tegra210-csi", .data = &tegra210_csi_soc },
 #endif

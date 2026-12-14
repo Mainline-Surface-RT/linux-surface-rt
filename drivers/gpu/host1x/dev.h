@@ -43,7 +43,8 @@ struct host1x_cdma_ops {
 	void (*timeout_destroy)(struct host1x_cdma *cdma);
 	void (*freeze)(struct host1x_cdma *cdma);
 	void (*resume)(struct host1x_cdma *cdma, u32 getptr);
-	void (*timeout_cpu_incr)(struct host1x_cdma *cdma, u32 getptr,
+	void (*timeout_cpu_incr)(struct host1x_cdma *cdma,
+				 struct host1x_syncpt *syncpt, u32 getptr,
 				 u32 syncpt_incrs, u32 syncval, u32 nr_slots);
 };
 
@@ -318,11 +319,12 @@ static inline void host1x_hw_cdma_resume(struct host1x *host,
 
 static inline void host1x_hw_cdma_timeout_cpu_incr(struct host1x *host,
 						   struct host1x_cdma *cdma,
+						   struct host1x_syncpt *syncpt,
 						   u32 getptr,
 						   u32 syncpt_incrs,
 						   u32 syncval, u32 nr_slots)
 {
-	host->cdma_op->timeout_cpu_incr(cdma, getptr, syncpt_incrs, syncval,
+	host->cdma_op->timeout_cpu_incr(cdma, syncpt, getptr, syncpt_incrs, syncval,
 					nr_slots);
 }
 
